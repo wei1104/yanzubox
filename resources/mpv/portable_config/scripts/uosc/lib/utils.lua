@@ -1037,6 +1037,9 @@ function render()
 		})
 	end
 
+	-- 导出播放控件显隐状态（uosc 在鼠标静止自动隐藏时置 cursor.hidden=true，移动时恢复 false）
+	mp.set_property_native('user-data/yanzu/controls-visible', (cursor and cursor.hidden) and 0 or 1)
+
 	-- Elements
 	for _, element in Elements:ipairs() do
 		if element.enabled then

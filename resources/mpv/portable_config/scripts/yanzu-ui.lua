@@ -366,7 +366,10 @@ local function fmt_speed(bytes)
 end
 
 render_info_bar = function()
-	if badge_state.showing or get_ud('user-data/yanzu/info-enabled', true) == false or mp.get_property_bool('idle-active') then
+	-- 跟随 uosc 播放控件显隐：控件隐藏（鼠标静止自动隐藏 / 菜单覆盖）时同步隐藏徽标栏
+	local ctrl_vis = tonumber(get_ud('user-data/yanzu/controls-visible', 1))
+	local controls_hidden = ctrl_vis ~= nil and ctrl_vis <= 0.05
+	if badge_state.showing or controls_hidden or get_ud('user-data/yanzu/info-enabled', true) == false or mp.get_property_bool('idle-active') then
 		clear_overlay(info_ov)
 		return
 	end
@@ -420,6 +423,17 @@ render_info_bar = function()
 end
 
 local info_bar_timer = mp.add_periodic_timer(1.0, render_info_bar)
+
+-- 控件显隐状态翻转时立即刷新徽标栏，避免 1s 轮询延迟导致慢半拍
+local last_ctrl_vis_state = nil
+mp.observe_property('user-data/yanzu/controls-visible', 'number', function(_, val)
+	val = tonumber(val)
+	local vis = val == nil or val > 0.05
+	if vis ~= last_ctrl_vis_state then
+		last_ctrl_vis_state = vis
+		render_info_bar()
+	end
+end)
 
 -- ---------------------------------------------------------------- 右键中文菜单
 
