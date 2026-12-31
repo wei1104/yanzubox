@@ -1,0 +1,154 @@
+{
+  "name": "yanzubox",
+  "version": "1.0.0",
+  "description": "yanzubox - Windows 桌面影视盒（豆瓣风片单 + TVBox 影视源聚合搜索 + 独立 mpv 播放器）",
+  "main": "./out/main/index.js",
+  "author": "yanzubox",
+  "license": "GPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wei1104/yanzubox.git"
+  },
+  "homepage": "https://github.com/wei1104/yanzubox",
+  "keywords": [
+    "electron",
+    "mpv",
+    "tvbox",
+    "douban",
+    "media-player"
+  ],
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "setup:runtime": "node scripts/setup-runtime.mjs",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "node tests/build.mjs && node --test tests/*.test.mjs",
+    "selftest": "electron . --selftest",
+    "dist": "electron-vite build && electron-builder --win",
+    "dist:dir": "electron-vite build && electron-builder --win --dir"
+  },
+  "dependencies": {
+    "fast-xml-parser": "^5.2.5",
+    "iconv-lite": "^0.6.3",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.0",
+    "electron": "^37.0.0",
+    "electron-builder": "^26.0.12",
+    "electron-vite": "^3.1.0",
+    "lucide-react": "^0.468.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "typescript": "^5.8.0",
+    "vite": "^6.3.0"
+  },
+  "build": {
+    "appId": "com.yanzubox.app",
+    "productName": "yanzubox",
+    "copyright": "yanzubox",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/mpv",
+        "to": "mpv",
+        "filter": [
+          "mpv.exe",
+          "mpv.com",
+          "d3dcompiler_43.dll"
+        ]
+      },
+      {
+        "from": "resources/mpv/portable_config",
+        "to": "mpv/portable_config",
+        "filter": [
+          "**/*",
+          "!cache",
+          "!cache/**/*",
+          "!subtitles",
+          "!subtitles/**/*",
+          "!screenshots",
+          "!screenshots/**/*",
+          "!watch_later",
+          "!watch_later/**/*",
+          "!*.log"
+        ]
+      },
+      {
+        "from": "resources/ocr",
+        "to": "ocr",
+        "filter": [
+          "ocr-worker.ps1"
+        ]
+      },
+      {
+        "from": "resources/libs",
+        "to": "libs"
+      },
+      {
+        "from": "resources/dex2jar",
+        "to": "dex2jar"
+      },
+      {
+        "from": "resources/stdspider",
+        "to": "stdspider"
+      },
+      {
+        "from": "resources/spider-host",
+        "to": "spider-host"
+      },
+      {
+        "from": "resources/jre",
+        "to": "jre"
+      },
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
+      }
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "yanzubox",
+      "artifactName": "yanzubox-${version}-setup.${ext}",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico"
+    },
+    "portable": {
+      "artifactName": "yanzubox-${version}-portable.${ext}"
+    }
+  }
+}

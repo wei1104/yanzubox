@@ -1,0 +1,21 @@
+node_modules/
+out/
+dist/
+release/
+.test-build/
+ref/
+*.log
+*.miora
+*.tsbuildinfo
+.DS_Store
+
+# 大体积第三方二进制运行时（不纳入 git，克隆后运行 npm run setup:runtime 自动补齐）
+resources/mpv/mpv.exe
+resources/mpv/mpv.com
+resources/jre/
+
+# mpv 本地播放缓存 / 历史（不随仓库分发）
+resources/mpv/portable_config/cache/
+resources/mpv/portable_config/subtitles/
+resources/mpv/portable_config/screenshots/
+resources/mpv/portable_config/watch_later/
