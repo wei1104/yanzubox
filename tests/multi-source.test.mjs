@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { normalizeConfig, resolveRelativeUrl } from '../.test-build/config.mjs';
 import {
   buildMergedSummary,
+  decodeImageMaskedConfig,
   makeSubscription,
   parseSourceUrlInput,
   parseTvboxJson,
@@ -37,6 +38,33 @@ test('parseTvboxJson 兼容 BOM、注释与尾逗号，不误伤 URL 中的 //�
   assert.equal(raw.sites[0].ext, 'https://example.com///not-comment');
   assert.throws(() => parseTvboxJson('{"hello":1}'), /sites/);
   assert.throws(() => parseTvboxJson('not json'), /合法 JSON/);
+  assert.throws(() => parseTvboxJson('<!DOCTYPE html><html><body>导航页</body></html>'), /网页（HTML）/);
+  assert.throws(() => parseTvboxJson('\uFFFD\uFFFD\uFFFDJFIF\u0000' + '\uFFFD'.repeat(200)), /图片或二进制/);
+});
+
+test('解析图片伪装 TVBox 配置（图片 + 8 位标记 + ** + Base64 JSON）', () => {
+  const json =
+    '\uFEFF{\n' +
+    '  // 图片伪装的配置常带注释和尾逗号\n' +
+    '  "sites": [{"key":"a","name":"A","type":1,"api":"https://cms.test/api.php/provide/vod/",},],\n' +
+    '  "lives": [],\n' +
+    '}';
+  const b64 = Buffer.from(json, 'utf8').toString('base64');
+  const img = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+    Buffer.from('JFIF\u0000fake-image-bytes-\u00ff\u00d9', 'latin1'),
+    Buffer.from('MltRdYhp**', 'latin1'),
+    Buffer.from(b64, 'latin1'),
+  ]);
+  const decoded = decodeImageMaskedConfig(img);
+  assert.ok(decoded && decoded.includes('"sites"'));
+  const raw = parseTvboxJson(decoded);
+  assert.equal(raw.sites.length, 1);
+  assert.equal(raw.sites[0].key, 'a');
+  // 普通图片、无标记或伪标记均不应误识别
+  assert.equal(decodeImageMaskedConfig(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x2a, 0x2a, 0x00])), null);
+  assert.equal(decodeImageMaskedConfig(Buffer.from('plain text without marker')), null);
+  assert.equal(decodeImageMaskedConfig(Buffer.from('badprefix!**' + b64)), null);
 });
 
 test('相对 ext / jar / spider 按各订阅自身 URL（含跳转后 baseUrl）解析并保留 md5', () => {
@@ -139,4 +167,30 @@ test('聚合搜索分组：同名跨源合并、同站去重、括号标签清�
   const ok = await withTimeout(Promise.resolve('fast'), 200, '测试');
   assert.equal(ok, 'fast');
   await assert.rejects(() => withTimeout(new Promise(() => {}), 40, '慢站点'), /超时/);
+});
+
+test('站点默认全部开启：disabledSites 只关闭指定站点，未启用订阅源下的站点不计入', () => {
+  const subA = { ...makeSubscription('https://a.test/tv.json', '源A', 1), enabled: true };
+  const subB = { ...makeSubscription('https://b.test/tv.json', '源B', 2), enabled: false };
+  const sumA = makeFakeSummary('a', [
+    { key: 's1', name: '站点1', type: 1, api: 'https://a.test/api.php' },
+    { key: 's2', name: '站点2', type: 1, api: 'https://a.test/api2.php' },
+  ], [], []);
+  const sumB = makeFakeSummary('b', [{ key: 's3', name: '站点3', type: 1, api: 'https://b.test/api.php' }], [], []);
+  const entries = new Map([
+    [subA.id, { summary: sumA, cached: false }],
+    [subB.id, { summary: sumB, cached: false }],
+  ]);
+  // 默认（disabled 为空）当前启用源内全部站点都开启
+  const all = buildMergedSummary([subA, subB], entries, []);
+  assert.equal(all.stats.enabled, 2);
+  assert.equal(all.sites.find((s) => s.uid === `${subA.id}::s1`)?.enabled, true);
+  assert.equal(all.sites.find((s) => s.uid === `${subA.id}::s2`)?.enabled, true);
+  assert.equal(all.sites.find((s) => s.uid === `${subB.id}::s3`)?.enabled, false, '未启用订阅源下的站点不启用');
+  // 单独关闭一个站点只影响该站点；全部关闭后启用数为 0
+  const oneOff = buildMergedSummary([subA, subB], entries, [`${subA.id}::s1`]);
+  assert.equal(oneOff.stats.enabled, 1);
+  assert.equal(oneOff.sites.find((s) => s.uid === `${subA.id}::s2`)?.enabled, true);
+  const allOff = buildMergedSummary([subA, subB], entries, [`${subA.id}::s1`, `${subA.id}::s2`]);
+  assert.equal(allOff.stats.enabled, 0);
 });

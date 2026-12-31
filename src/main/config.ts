@@ -36,6 +36,44 @@ export const GUARD_EQUIVALENTS: Record<string, string> = {
   csp_AiNewWoNiu4KGuard: 'csp_AiNewWoNiu4K', // 蜗牛 4K
   csp_AiPan1MeGuard: 'csp_AiPan1Me', // 盘迷 4K
   csp_AiNewYiDong4KGuard: 'csp_AiNewYiDong4K', // 逸动 4K（移动云盘原画）
+  // 其它配置源里的同站/同源 Guard 等价映射（实测搜索可用）：
+  // 饭太硬源：玩偶哥哥 4K、立播、热播、文采、粤迷、厂长
+  csp_WoGGGuard: 'csp_AiNewWogg',
+  csp_LibvioGuard: 'csp_AiNewLibvio',
+  csp_AppTTGuard: 'csp_WexAiReBo',
+  csp_JpysGuard: 'csp_WexAiWenCai',
+  csp_MaiDuiDuiGuard: 'csp_WexAiYueYue',
+  csp_NewCzGuard: 'csp_WexAiJuXiaFan',
+  // 王二小源中同批已脱壳类对应的 Guard 名称
+  csp_WexAiReBoGuard: 'csp_WexAiReBo',
+  csp_WexAiWenCaiGuard: 'csp_WexAiWenCai',
+  csp_WexAiYueYueGuard: 'csp_WexAiYueYue',
+  csp_WexAiJuXiaFanGuard: 'csp_WexAiJuXiaFan',
+  // 内置 wex4k-spider.jar 里已有等价实现、逐个实测能返回数据/搜索结果的 Guard 映射
+  // （动漫、短剧、漫剧、听书、音乐、直播、盘搜综合等，王二小源与饭太硬源通用）
+  csp_WexAiHanXiaoQuanGuard: 'csp_WexAiHanXiaoQuan', // 王二小 韩剧秒播（首页可返回片单）
+  csp_WexAiPingGuoGuard: 'csp_WexAiPingGuo', // 王二小 苹果秒播（搜索实测可出结果）
+  csp_WexAiJuZhiGuard: 'csp_WexAiJuZhi', // 王二小 橘汁秒播（搜索实测可出结果）
+  csp_NmyswvGuard: 'csp_WexAiPingGuo', // 饭太硬 糯米秒播 → 苹果（搜索实测可出结果）
+  csp_LiveAiHuYaGuard: 'csp_LiveAiHuYa', // 王二小 虎牙直播（搜索实测可出结果）
+  csp_LiveAiDouYuGuard: 'csp_LiveAiDouYu', // 王二小 斗鱼直播（搜索实测可出结果）
+  csp_ManJuAiHongGuoGuard: 'csp_ManJuAiHongGuo', // 王二小 漫短小红（搜索实测可出结果）
+  csp_ManJuAiHuoLongGuard: 'csp_ManJuAiHuoLong', // 王二小 漫剧小龙
+  csp_ManJuAiQiMaoGuard: 'csp_ManJuAiQiMao', // 王二小 漫剧小猫
+  csp_ManJuAiXiFanGuard: 'csp_ManJuAiXiFan', // 王二小 漫短小喜
+  csp_DuanJuAiQiMiaoGuard: 'csp_DuanJuAiQiMiao', // 王二小 短剧小猫
+  csp_DuanJuAiWeiGuanGuard: 'csp_DuanJuAiWeiGuan', // 王二小 短剧小薇
+  csp_AnimeAiGongHeGuoGuard: 'csp_AnimeAiGongHeGuo', // 王二小 共和动漫
+  csp_AnimeAiMoDuGuard: 'csp_AnimeAiMoDu', // 王二小 魔都动漫
+  csp_BookHongGuoGuard: 'csp_BookHongGuo', // 王二小 小红听书
+  csp_BookHeMaGuard: 'csp_BookHeMa', // 王二小 小马听书
+  csp_MusicAiKuWoaGuard: 'csp_MusicAiKuWoa', // 王二小 小酷音乐
+  // 盘搜综合：饭太硬的盘搜/易搜（S_zps）、盘她、盘他、优汐与王二小的盘搜综合都走统一的盘搜类
+  csp_SoAiHaiYinGuard: 'csp_SoAiHaiYin',
+  csp_S_zpsGuard: 'csp_SoAiHaiYin',
+  csp_YpanSoGuard: 'csp_SoAiHaiYin',
+  csp_BpanSoGuard: 'csp_SoAiHaiYin',
+  csp_UuSsGuard: 'csp_SoAiHaiYin',
   // 注：以下 Guard 类实测没有可用的标准等价实现，不在此处强行映射——
   // - csp_WexAppV7Guard：标准 AppV7 能返回分类，但首页/分类/搜索全部为空列表（缺少 Guard 的签名/接口数据）；
   // - csp_WexAiJianPianGuard / csp_WexAiGuaZiGuard / csp_WoggGuard 等：标准类缺少 Guard 内置的站点列表或 ext，
@@ -87,6 +125,27 @@ export const WEX4K_CLASSES = new Set([
   'AiNewWoNiu4K',
   'AiPan1Me',
   'AiNewYiDong4K',
+  'WexAiReBo',
+  'WexAiWenCai',
+  'WexAiYueYue',
+  'WexAiJuXiaFan',
+  'WexAiHanXiaoQuan',
+  'WexAiPingGuo',
+  'WexAiJuZhi',
+  'LiveAiHuYa',
+  'LiveAiDouYu',
+  'ManJuAiHongGuo',
+  'ManJuAiHuoLong',
+  'ManJuAiQiMao',
+  'ManJuAiXiFan',
+  'DuanJuAiQiMiao',
+  'DuanJuAiWeiGuan',
+  'AnimeAiGongHeGuo',
+  'AnimeAiMoDu',
+  'BookHongGuo',
+  'BookHeMa',
+  'MusicAiKuWoa',
+  'SoAiHaiYin',
 ]);
 
 /**

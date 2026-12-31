@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -18,6 +18,7 @@ import type { AppInfo, ConfigSummary, LogEntry, Site, SourceSummaryInfo } from '
 import { api, cleanError, formatDate } from '../api';
 import PanLoginPanel from './PanLoginPanel';
 import SmartPlaybackPanel from './SmartPlaybackPanel';
+import SoftwareUpdatePanel from './SoftwareUpdatePanel';
 
 interface SettingsPageProps {
   info: AppInfo | null;
@@ -67,18 +68,22 @@ function ToggleSwitch({
 
 function SiteRow({
   site,
+  sourceEnabled,
   busy,
   onToggle,
 }: {
   site: Site;
+  sourceEnabled: boolean;
   busy?: boolean;
   onToggle: (site: Site, enabled: boolean) => void;
 }): React.JSX.Element {
   const s = site.support;
-  const enabled = Boolean(site.enabled) && s.supported;
-  const willSearch = enabled && (site.searchable === 1 || site.quickSearch === 1);
+  // 开关只表示「站点开关状态」；所属源未开启时后端 site.enabled 为 false，这里再用 sourceEnabled 兜底区分原因。
+  const switchOn = Boolean(site.enabled) && sourceEnabled;
+  const active = switchOn && s.supported;
+  const searchable = site.support.resolvedApi === 'csp_Bili' || site.searchable === 1 || site.quickSearch === 1;
   return (
-    <div className={`site-row ${s.supported ? 'ok' : 'no'} ${!enabled ? 'site-disabled' : ''}`}>
+    <div className={`site-row ${s.supported ? 'ok' : 'no'} ${!active ? 'site-disabled' : ''}`}>
       <div className="site-row-main">
         <span className="site-status">{s.supported ? <CheckCircle2 size={15} /> : <XCircle size={15} />}</span>
         <div className="site-row-text">
@@ -88,16 +93,24 @@ function SiteRow({
             <span className="site-row-key">{site.key}</span>
             <span className={`tag ${s.supported ? 'tag-ok' : 'tag-dim'}`}>{kindLabel(site)}</span>
             {s.browseOnly && <span className="tag tag-dim">仅片单</span>}
-            {!site.enabled && <span className="tag tag-off">已停用</span>}
-            {enabled && (willSearch ? <span className="tag tag-search">聚合搜索</span> : <span className="tag tag-dim">仅浏览</span>)}
+            {!sourceEnabled ? (
+              <span className="tag tag-dim">所属源未开启</span>
+            ) : switchOn ? (
+              <span className={`tag ${s.supported ? 'tag-search' : 'tag-dim'}`}>
+                {s.supported ? '已开启' : '开关已开·不支持运行'}
+              </span>
+            ) : (
+              <span className="tag tag-off">已关闭</span>
+            )}
+            {active && !searchable && <span className="tag tag-dim">仅浏览</span>}
           </div>
           <div className="site-row-detail" title={s.reason ?? site.api}>
             {s.supported
               ? s.kind === 'cms'
                 ? site.api
                 : s.mappedFrom
-                  ? `${s.mappedFrom} → ${s.resolvedApi}${site.searchable === 1 ? ' · 支持搜索' : ''}`
-                  : `${site.api}${site.searchable === 1 ? ' · 支持搜索' : ''}`
+                  ? `${s.mappedFrom} → ${s.resolvedApi}${searchable ? ' · 支持搜索' : ' · 仅浏览'}`
+                  : `${site.api}${searchable ? ' · 支持搜索' : ' · 仅浏览'}`
               : s.reason ?? '未知原因'}
           </div>
         </div>
@@ -107,14 +120,16 @@ function SiteRow({
           <Loader2 size={15} className="spin" />
         ) : (
           <ToggleSwitch
-            checked={enabled}
+            checked={switchOn}
             disabled={!s.supported}
             title={
               !s.supported
                 ? s.reason || '该站点当前版本不支持运行'
-                : enabled
-                  ? '关闭后不再出现在首页片源中，也不参与聚合搜索'
-                  : '开启后可用于首页浏览与聚合搜索'
+                : !sourceEnabled
+                  ? `所属订阅源「${site.sourceName ?? ''}」未开启；点击开启此站点会自动切换到该源`
+                  : switchOn
+                    ? '点击关闭此站点'
+                    : '点击开启此站点'
             }
             onChange={(next) => onToggle(site, next)}
           />
@@ -134,6 +149,7 @@ export default function SettingsPage({
 }: SettingsPageProps): React.JSX.Element {
   const [urlInput, setUrlInput] = useState('');
   const [nameInput, setNameInput] = useState('');
+  const urlInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [adding, setAdding] = useState(false);
   const [busySourceId, setBusySourceId] = useState<string | null>(null);
   const [refreshAllBusy, setRefreshAllBusy] = useState(false);
@@ -142,12 +158,12 @@ export default function SettingsPage({
   const [editingName, setEditingName] = useState('');
   const [siteFilter, setSiteFilter] = useState('');
   const [sourceFilter, setSourceFilter] = useState('');
+  const sourceFilterInited = useRef(false);
   const [onlySupported, setOnlySupported] = useState(false);
   const [onlyEnabled, setOnlyEnabled] = useState(false);
-  const [onlySearchable, setOnlySearchable] = useState(false);
   const [showSites, setShowSites] = useState(true);
-  const [batchBusy, setBatchBusy] = useState(false);
   const [siteBusyUid, setSiteBusyUid] = useState('');
+  const [siteBatchBusy, setSiteBatchBusy] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logsLoading, setLogsLoading] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
@@ -179,15 +195,39 @@ export default function SettingsPage({
     return () => window.clearTimeout(t);
   }, [confirmDeleteId]);
 
+  /**
+   * 用户容易把订阅链接误粘贴到下方「源名称」输入框；一旦识别到 http(s) 链接且上方地址框为空，
+   * 自动把它移到正确的订阅地址框并聚焦，避免误报「请输入至少一个影视源地址」。
+   */
+  const handleNameInputChange = (value: string): void => {
+    if (!urlInput.trim() && /^\s*https?:\/\//i.test(value)) {
+      setUrlInput(value.trim());
+      setNameInput('');
+      urlInputRef.current?.focus();
+      showToast('已把订阅链接移到上方的地址输入框，点「添加源」即可', 'info');
+      return;
+    }
+    setNameInput(value);
+  };
+
   const addSources = async (): Promise<void> => {
-    const text = urlInput.trim();
+    let text = urlInput.trim();
+    let name = nameInput.trim();
+    // 兜底：若链接仍留在「源名称」框里（例如自动粘贴/脚本填入），提交时自动纠正为订阅地址
+    if (!text && /^https?:\/\//i.test(name)) {
+      text = name;
+      name = '';
+      setUrlInput(text);
+      setNameInput('');
+      urlInputRef.current?.focus();
+    }
     if (!text) {
       showToast('请输入至少一个影视源地址', 'error');
       return;
     }
     setAdding(true);
     try {
-      const res = await api.addSources({ urls: text, name: nameInput.trim() || undefined });
+      const res = await api.addSources({ urls: text, name: name || undefined });
       onConfigChanged(res.summary);
       if (res.addedCount > 0) {
         setUrlInput('');
@@ -214,8 +254,8 @@ export default function SettingsPage({
       onConfigChanged(cfg);
       showToast(
         enabled
-          ? `已开启「${sub.name}」：当前共 ${cfg.stats.supported} 个可用站点参与浏览与搜索`
-          : `已关闭「${sub.name}」，其站点与直播源不再参与浏览和聚合搜索`,
+          ? `已开启「${sub.name}」并关闭其它订阅源：当前共 ${cfg.stats.supported} 个可用站点`
+          : `已关闭「${sub.name}」，其站点与直播源不再参与浏览和搜索`,
       );
     } catch (e) {
       showToast(`切换订阅源失败：${cleanError(e)}`, 'error');
@@ -292,28 +332,45 @@ export default function SettingsPage({
   };
 
   const toggleSite = async (site: Site, enabled: boolean): Promise<void> => {
+    const uid = site.uid || '';
+    const prevEnabledSources = new Set((config?.sources ?? []).filter((x) => x.enabled).map((x) => x.id));
     setSiteBusyUid(site.uid || site.key);
     try {
-      const cfg = await api.setSiteEnabled(site.uid || '', enabled);
+      const cfg = await api.setSiteEnabled(uid, enabled);
       onConfigChanged(cfg);
+      const after = cfg.sites.find((s) => s.uid === uid);
+      const nowOn = Boolean(after?.enabled);
+      const sourceSwitched = Boolean(site.sourceId && !prevEnabledSources.has(site.sourceId) && after?.sourceId && (cfg.sources ?? []).some((x) => x.id === site.sourceId && x.enabled));
+      if (enabled && nowOn) {
+        showToast(
+          sourceSwitched
+            ? `已切换到所属源「${after?.sourceName ?? ''}」并开启站点「${site.name}」（原订阅源已自动关闭）`
+            : `已开启站点「${site.name}」`,
+        );
+      } else if (!enabled && !nowOn) {
+        showToast(`已关闭站点「${site.name}」`);
+      } else {
+        showToast(`站点「${site.name}」状态未变更，请检查其所属订阅源是否开启`, 'error');
+      }
     } catch (e) {
-      showToast(`切换站点开关失败：${cleanError(e)}`, 'error');
+      showToast(`切换站点失败：${cleanError(e)}`, 'error');
     } finally {
       setSiteBusyUid('');
     }
   };
 
-  const batchSetSites = async (enabled: boolean, uids: string[]): Promise<void> => {
-    if (!uids.length) return;
-    setBatchBusy(true);
+  const setAllSites = async (enabled: boolean): Promise<void> => {
+    setSiteBatchBusy(true);
     try {
-      const cfg = await api.setAllSitesEnabled({ siteUids: uids, enabled });
+      const cfg = await api.setAllSitesEnabled({ enabled });
       onConfigChanged(cfg);
-      showToast(`已${enabled ? '开启' : '关闭'} ${uids.length} 个站点`);
+      const activeIds = new Set((cfg.sources ?? []).filter((x) => x.enabled).map((x) => x.id));
+      const n = (cfg.sites ?? []).filter((s) => s.enabled && s.support.supported && s.sourceId && activeIds.has(s.sourceId)).length;
+      showToast(enabled ? `已全部开启当前源下 ${n} 个可用站点` : '已全部关闭当前源下的站点');
     } catch (e) {
-      showToast(`批量设置失败：${cleanError(e)}`, 'error');
+      showToast(`批量操作失败：${cleanError(e)}`, 'error');
     } finally {
-      setBatchBusy(false);
+      setSiteBatchBusy(false);
     }
   };
 
@@ -323,7 +380,6 @@ export default function SettingsPage({
       if (sourceFilter && s.sourceId !== sourceFilter) return false;
       if (onlySupported && !s.support.supported) return false;
       if (onlyEnabled && !s.enabled) return false;
-      if (onlySearchable && !(s.enabled && (s.searchable === 1 || s.quickSearch === 1))) return false;
       if (!kw) return true;
       return (
         s.name.toLowerCase().includes(kw) ||
@@ -333,26 +389,39 @@ export default function SettingsPage({
         (s.support.resolvedApi ?? '').toLowerCase().includes(kw)
       );
     });
-  }, [config, siteFilter, sourceFilter, onlySupported, onlyEnabled, onlySearchable]);
+  }, [config, siteFilter, sourceFilter, onlySupported, onlyEnabled]);
+
+  // 首次拿到配置时，站点列表默认只看当前启用的订阅源（避免把其它已关闭源的站点混进来误判开关状态）
+  useEffect(() => {
+    if (!config?.sources?.length || sourceFilterInited.current) return;
+    sourceFilterInited.current = true;
+    const active = config.sources.find((s) => s.enabled);
+    if (active) setSourceFilter(active.id);
+  }, [config?.sources]);
 
   const sources = config?.sources ?? [];
   const enabledSources = sources.filter((s) => s.enabled).length;
+  const enabledSourceIds = new Set(sources.filter((s) => s.enabled).map((s) => s.id));
   const enabledSiteCount = config?.stats.enabled ?? 0;
+  const activeSourceSites = (config?.sites ?? []).filter((s) => Boolean(s.sourceId && enabledSourceIds.has(s.sourceId)));
+  const activeSourceEnabledCount = activeSourceSites.filter((s) => s.enabled).length;
+  const activeSourceSupportedEnabledCount = activeSourceSites.filter((s) => s.enabled && s.support.supported).length;
+  const currentSourceSiteCount = (config?.sites ?? []).filter(
+    (s) => s.support.supported && sources.some((x) => x.enabled && x.id === s.sourceId),
+  ).length;
   const stats = config?.stats;
-  const filteredUids = filteredSites
-    .filter((s) => s.support.supported && s.uid)
-    .map((s) => s.uid as string);
 
   return (
     <div className="settings-page">
       {/* ---------------------------------------------------------- 多订阅源管理 */}
       <section className="panel" id="multi-source-panel">
         <div className="panel-title">
-          <Layers size={17} /> 影视源订阅（支持添加多个源，独立启停）
+          <Layers size={17} /> 影视源订阅（和 TVBox 一样，同一时间只启用一个源）
         </div>
 
         <div className="source-add-box">
           <textarea
+            ref={urlInputRef}
             className="input source-url-textarea"
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
@@ -364,8 +433,8 @@ export default function SettingsPage({
             <input
               className="input source-name-input"
               value={nameInput}
-              onChange={(e) => setNameInput(e.target.value)}
-              placeholder="源名称（可选，默认取域名）"
+              onChange={(e) => handleNameInputChange(e.target.value)}
+              placeholder="给这个源起个名字（可选，不填自动用域名）"
               maxLength={40}
               spellCheck={false}
             />
@@ -378,7 +447,7 @@ export default function SettingsPage({
           </div>
         </div>
         <div className="panel-hint">
-          软件不内置任何默认源，所有订阅地址只保存在本机数据目录。关闭某个订阅后，它的站点、直播与解析接口会立即退出首页和聚合搜索（不会联网拉取它）；再次开启时优先使用缓存即时恢复。
+          软件不内置任何默认源，所有订阅地址只保存在本机数据目录。同一时间只启用一个订阅源：开启某个源会自动关闭其它源；关闭当前源后其站点会退出首页和搜索（不会联网拉取它）。源内站点默认全部开启，可在下方「影视站点」中单独开关或批量全部开启/关闭。
         </div>
 
         {sources.length === 0 ? (
@@ -400,7 +469,7 @@ export default function SettingsPage({
                     <ToggleSwitch
                       checked={sub.enabled}
                       disabled={busySourceId !== null}
-                      title={sub.enabled ? '关闭此订阅源' : '开启此订阅源'}
+                      title={sub.enabled ? '关闭此订阅源' : '开启此订阅源（会自动关闭其它订阅源）'}
                       onChange={(next) => void toggleSource(sub, next)}
                     />
                   )}
@@ -531,6 +600,8 @@ export default function SettingsPage({
       {/* ---------------------------------------------------------- 网盘扫码登录 */}
       <SmartPlaybackPanel showToast={showToast} />
 
+      <SoftwareUpdatePanel info={info} showToast={showToast} />
+
       <section className="panel" id="netdisk-login-panel">
         <div className="panel-title">
           <QrCode size={17} /> 网盘扫码登录（支持 8 家网盘，4K 网盘原画依赖对应 Cookie）
@@ -538,11 +609,11 @@ export default function SettingsPage({
         <PanLoginPanel showToast={showToast} />
       </section>
 
-      {/* ---------------------------------------------------------- 站点启停与搜索范围 */}
+      {/* ---------------------------------------------------------- 影视站点（源内站点开关，默认全部开启） */}
       <section className="panel" id="site-manage-panel">
         <div className="panel-title toggle-title" onClick={() => setShowSites((v) => !v)}>
           <span>
-            <ScrollText size={17} /> 站点启停与聚合搜索范围（启用 {enabledSiteCount} / 合并 {config?.sites.length ?? 0}）
+            <ScrollText size={17} /> 影视站点（当前源已开启 {activeSourceEnabledCount} / {activeSourceSites.length} 个可用 {activeSourceSupportedEnabledCount} 个，默认全部开启）
           </span>
           <span className="link-btn">{showSites ? '收起' : '展开'}</span>
         </div>
@@ -579,28 +650,26 @@ export default function SettingsPage({
                 <input type="checkbox" checked={onlyEnabled} onChange={(e) => setOnlyEnabled(e.target.checked)} />
                 只看已开启
               </label>
-              <label className="checkbox">
-                <input type="checkbox" checked={onlySearchable} onChange={(e) => setOnlySearchable(e.target.checked)} />
-                只看参与聚合搜索的
-              </label>
               <span className="panel-hint inline">筛选命中 {filteredSites.length} 个站点</span>
             </div>
             <div className="form-row site-batch-row">
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
-                disabled={batchBusy || !filteredUids.length}
-                onClick={() => void batchSetSites(true, filteredUids)}
+                disabled={siteBatchBusy || currentSourceSiteCount === 0}
+                title="开启当前启用订阅源下的全部可用站点"
+                onClick={() => void setAllSites(true)}
               >
-                开启当前筛选的站点（{filteredUids.length}）
+                <CheckCircle2 size={14} /> 当前源全部开启（{currentSourceSiteCount}）
               </button>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
-                disabled={batchBusy || !filteredUids.length}
-                onClick={() => void batchSetSites(false, filteredUids)}
+                disabled={siteBatchBusy || currentSourceSiteCount === 0}
+                title="关闭当前启用订阅源下的全部可用站点"
+                onClick={() => void setAllSites(false)}
               >
-                关闭当前筛选的站点
+                <XCircle size={14} /> 当前源全部关闭
               </button>
             </div>
             <div className="site-table">
@@ -611,6 +680,7 @@ export default function SettingsPage({
                   <SiteRow
                     key={s.uid || s.key}
                     site={s}
+                    sourceEnabled={sources.some((x) => x.enabled && x.id === s.sourceId)}
                     busy={siteBusyUid !== '' && siteBusyUid === (s.uid || s.key)}
                     onToggle={(site, enabled) => void toggleSite(site, enabled)}
                   />
@@ -618,7 +688,7 @@ export default function SettingsPage({
               )}
             </div>
             <div className="panel-hint">
-              开关说明：订阅源开关控制「一整条订阅」；这里的站点开关控制「具体某一个影视站」（带「聚合搜索」标签的站点会在顶部搜索时并发查询并合并同名结果，带「仅浏览」标签的站点参与首页但不参与默认聚合搜索）。
+              全部订阅源下共 {enabledSiteCount} 个站点开关处于开启状态；开关只对「所属源已开启」的站点真正生效。站点默认全部开启，可单独开关，也可用上方「全部开启 / 全部关闭」批量操作（作用于当前启用订阅源下的全部可用站点）。若某个站点标着「所属源未开启」，点它的开关会自动切换到它的所属源再开启。订阅源层面同一时间只启用一个源（在「影视源订阅」中切换）；只有已开启且支持搜索的站点会参与首页搜索与豆瓣影片自动搜索，标有「仅浏览」的站点只能看片单、不支持搜索。
             </div>
           </>
         )}
@@ -742,8 +812,8 @@ export default function SettingsPage({
       <section className="panel about">
         <div className="panel-title">关于 yanzubox</div>
         <div className="panel-hint">
-          yanzubox 是一款 Windows 桌面影视盒：支持添加多条 TVBox 订阅源、单独开关任意订阅或站点、跨开启站点并发聚合搜索（同名合并与来源筛选），兼容影视站点、直播与解析接口，
-          视频在独立的 mpv 窗口中播放，支持收藏、观看历史与续播。软件默认不带任何内置影视源。
+          yanzubox 是一款模仿手机端 TVBox 的 Windows 桌面影视盒：支持添加多条 TVBox 订阅源、像 TVBox 一样同一时间只启用一个订阅源，该源下的站点（默认全部开启）参与浏览与搜索；
+          兼容影视站点、直播与解析接口，视频可独立 mpv 窗口或内嵌播放，支持收藏、观看历史、续播、智能去广告与检查更新。软件默认不带任何内置影视源。
         </div>
       </section>
     </div>

@@ -1,13 +1,13 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   AcceleratorStats,
-  AdSkipMemoryItem,
   AppInfo,
   CategoryResult,
   ConfigSummary,
   FavoriteItem,
   HistoryItem,
   HomeResult,
+  IntroOutroItem,
   LiveChannel,
   LiveListResult,
   LogEntry,
@@ -23,6 +23,7 @@ import type {
   SearchProgressEvent,
   SearchResult,
   Settings,
+  UpdateStatus,
   VideoDetail,
 } from '../shared/types';
 import type { DoubanSubject, DoubanSubjectsQuery } from '../shared/douban';
@@ -38,9 +39,27 @@ const api = {
     ipcRenderer.on('win:maximized', listener);
     return () => ipcRenderer.removeListener('win:maximized', listener);
   },
+  windowToggleFullscreen: (force?: boolean): Promise<boolean> =>
+    ipcRenderer.invoke('win:toggleFullscreen', typeof force === 'boolean' ? force : undefined),
+  windowIsFullscreen: (): Promise<boolean> => ipcRenderer.invoke('win:isFullscreen'),
+  onWindowFullscreen: (callback: (fullscreen: boolean) => void): (() => void) => {
+    const listener = (_event: unknown, fullscreen: boolean): void => callback(fullscreen);
+    ipcRenderer.on('win:fullscreen', listener);
+    return () => ipcRenderer.removeListener('win:fullscreen', listener);
+  },
+  onPlayerActivity: (callback: (ev: { x: number; y: number }) => void): (() => void) => {
+    const listener = (_event: unknown, ev: { x: number; y: number }): void => callback(ev);
+    ipcRenderer.on('player:activity', listener);
+    return () => ipcRenderer.removeListener('player:activity', listener);
+  },
   openPath: (which: 'data' | 'logs' | 'resources'): Promise<void> => ipcRenderer.invoke('app:openPath', which),
 
   getConfig: (force = false): Promise<ConfigSummary> => ipcRenderer.invoke('config:get', force),
+  onConfigUpdated: (callback: (cfg: ConfigSummary) => void): (() => void) => {
+    const listener = (_event: unknown, cfg: ConfigSummary): void => callback(cfg);
+    ipcRenderer.on('config:updated', listener);
+    return () => ipcRenderer.removeListener('config:updated', listener);
+  },
   addSources: (args: {
     urls: string | string[];
     name?: string;
@@ -54,17 +73,31 @@ const api = {
   setSiteEnabled: (siteUid: string, enabled: boolean): Promise<ConfigSummary> =>
     ipcRenderer.invoke('sites:setEnabled', { siteUid, enabled }),
   setAllSitesEnabled: (args: {
+    enabled: boolean;
     sourceId?: string;
     siteUids?: string[];
-    enabled: boolean;
   }): Promise<ConfigSummary> => ipcRenderer.invoke('sites:setAllEnabled', args),
   getSettings: (): Promise<Settings> => ipcRenderer.invoke('settings:get'),
   updateSettings: (patch: Partial<Settings>): Promise<Settings> => ipcRenderer.invoke('settings:update', patch),
-  adSkipMemory: (): Promise<AdSkipMemoryItem[]> => ipcRenderer.invoke('adskip:memory'),
-  adSkipClearMemory: (key?: string): Promise<AdSkipMemoryItem[]> =>
-    ipcRenderer.invoke('adskip:clearMemory', key ? { key } : {}),
-  adSkipRememberCurrent: (): Promise<{ seconds: number }> => ipcRenderer.invoke('adskip:rememberCurrent'),
   adSkipUndo: (): Promise<PlayerState> => ipcRenderer.invoke('adskip:undo'),
+  introOutroList: (): Promise<IntroOutroItem[]> => ipcRenderer.invoke('introoutro:list'),
+  introOutroSet: (args: {
+    vodName?: string;
+    introEnd?: number | null;
+    outroStart?: number | null;
+  }): Promise<IntroOutroItem> => ipcRenderer.invoke('introoutro:set', args),
+  introOutroClear: (key?: string): Promise<IntroOutroItem[]> =>
+    ipcRenderer.invoke('introoutro:clear', key ? { key } : {}),
+  checkUpdate: (manual = true): Promise<UpdateStatus> => ipcRenderer.invoke('update:check', { manual }),
+  getUpdateStatus: (): Promise<UpdateStatus> => ipcRenderer.invoke('update:status'),
+  downloadAndInstallUpdate: (): Promise<UpdateStatus> => ipcRenderer.invoke('update:install'),
+  dismissUpdate: (version: string): Promise<Settings> => ipcRenderer.invoke('update:dismiss', { version }),
+  openUpdateRelease: (url: string): Promise<void> => ipcRenderer.invoke('update:openRelease', url),
+  onUpdateStatus: (callback: (status: UpdateStatus) => void): (() => void) => {
+    const listener = (_event: unknown, status: UpdateStatus): void => callback(status);
+    ipcRenderer.on('update:status', listener);
+    return () => ipcRenderer.removeListener('update:status', listener);
+  },
   accelStats: (): Promise<AcceleratorStats> => ipcRenderer.invoke('accel:stats'),
   startPanQr: (provider: PanQrProvider): Promise<PanQrStartResult> => ipcRenderer.invoke('panQr:start', provider),
   pollPanQr: (sessionId: string): Promise<PanQrPollResult> => ipcRenderer.invoke('panQr:poll', sessionId),
@@ -96,6 +129,9 @@ const api = {
   playerCommand: (cmd: { type: string; value?: number | boolean | string | null }): Promise<PlayerState> =>
     ipcRenderer.invoke('player:command', cmd),
   playerScreenshot: (): Promise<string> => ipcRenderer.invoke('player:screenshot'),
+  setEmbedRect: (rect: { x: number; y: number; width: number; height: number }): Promise<void> =>
+    ipcRenderer.invoke('player:setEmbedRect', rect),
+  pickCustomPlayer: (): Promise<string> => ipcRenderer.invoke('dialog:pickPlayer'),
   onPlayerState: (callback: (state: PlayerState) => void): (() => void) => {
     const listener = (_event: unknown, state: PlayerState): void => callback(state);
     ipcRenderer.on('player:state', listener);

@@ -91,6 +91,44 @@ export function parseSourceUrlInput(input: string | string[]): string[] {
   return out;
 }
 
+function decodeBase64Config(tail: string): string | null {
+  const compact = tail.replace(/[\r\n\t ]+/g, '').trim();
+  if (compact.length < 16) return null;
+  // 兼容 URL-safe Base64（- / _）与标准 Base64
+  const normalized = compact.replace(/-/g, '+').replace(/_/g, '/');
+  try {
+    const text = Buffer.from(normalized, 'base64').toString('utf8').replace(/^\uFEFF/, '').trim();
+    return text.startsWith('{') ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 识别并解码 TVBox 常见的「图片伪装配置」：
+ * 合法 JPEG/PNG/BMP 等图片字节后追加 8 位随机标记 + `**` + Base64(JSON)。
+ * 安卓端 TVBox 的 ApiConfig.FindResult 会自动剥离图片并解码，网页/普通请求看则是一张图片。
+ */
+export function decodeImageMaskedConfig(raw: Uint8Array | Buffer): string | null {
+  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+  if (!buf.length) return null;
+  const text = buf.toString('latin1');
+  let from = 0;
+  while (from < text.length) {
+    const idx = text.indexOf('**', from);
+    if (idx < 0) return null;
+    from = idx + 2;
+    if (idx < 8) continue;
+    // 标记前必须是 8 位字母数字随机串，排除图片二进制里偶然出现的 **
+    if (!/^[A-Za-z0-9]{8}$/.test(text.slice(idx - 8, idx))) continue;
+    const tail = text.slice(idx + 2).trim();
+    if (!tail || !/^[A-Za-z0-9+/=_\-\s]+$/.test(tail)) continue;
+    const decoded = decodeBase64Config(tail);
+    if (decoded) return decoded;
+  }
+  return null;
+}
+
 /**
  * 解析 TVBox 订阅 JSON。除了标准 JSON，还兼容 GitHub 上常见的 `//`、`/* *\/` 注释和尾逗号。
  */
@@ -148,7 +186,18 @@ export function parseTvboxJson(text: string): RawConfig {
     raw = tryParse(noTrailing);
   }
 
-  if (!raw) throw new Error('订阅内容不是合法 JSON（前 80 字：' + cleaned.slice(0, 80).replace(/\s+/g, ' ') + '）');
+  if (!raw) {
+    const head = cleaned.slice(0, 400).trimStart();
+    if (/^<!doctype\s+html|^<html[\s>]|^<head[\s>]|^<body[\s>]|^<\?xml[\s>]|^<!--/i.test(head) || /<html[\s>]/i.test(head)) {
+      throw new Error(
+        '该地址返回的是网页（HTML）而不是 TVBox 接口 JSON：请填写导航页里「接口配置」复制出来的 JSON 地址，不要填导航页地址',
+      );
+    }
+    if ((cleaned.slice(0, 2000).match(/\uFFFD/g) ?? []).length > 20) {
+      throw new Error('该地址返回的是图片或二进制内容而不是 JSON（可能被网站防火墙拦截，或接口已失效）');
+    }
+    throw new Error('订阅内容不是合法 JSON（前 80 字：' + cleaned.slice(0, 80).replace(/\s+/g, ' ') + '）');
+  }
   if (!Array.isArray(raw.sites) && !Array.isArray(raw.lives)) {
     throw new Error('订阅 JSON 中既没有 sites 也没有 lives 字段，不是有效的 TVBox 配置');
   }
@@ -213,6 +262,7 @@ export function buildMergedSummary(
       }
       globalKeys.add(key);
       const uid = `${sub.id}::${s.key}`;
+      // 站点默认全部开启（不在 disabledSites 中即为开启）；只统计已启用订阅源下的站点
       const enabled = Boolean(sub.enabled && !disabled.has(uid));
       if (enabled) subEnabledCount++;
       allSites.push({

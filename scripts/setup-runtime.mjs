@@ -116,7 +116,7 @@ async function setupJre() {
       path.join(jdkBin, 'jlink.exe'),
       [
         '--add-modules',
-        'java.base,java.desktop,java.management,java.naming,java.net.http,java.scripting,java.sql,java.xml,jdk.crypto.ec,jdk.unsupported',
+        'java.base,java.management,java.naming,java.net.http,java.sql,java.xml,jdk.crypto.ec,jdk.unsupported,jdk.zipfs',
         '--strip-debug',
         '--no-man-pages',
         '--no-header-files',

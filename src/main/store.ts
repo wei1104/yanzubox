@@ -4,6 +4,7 @@ import path from 'node:path';
 import type {
   FavoriteItem,
   HistoryItem,
+  IntroOutroItem,
   LiveListResult,
   RawConfig,
   Settings,
@@ -36,22 +37,38 @@ export function writeJsonFile(file: string, value: unknown): void {
   renameSync(tmp, file);
 }
 
+/** 清洗剧名：去掉「第X集」与年份/语言括号，让同一部剧不同集共享片头片尾设置。 */
+export function normalizePlayTitle(vodName?: string): string {
+  return String(vodName || '')
+    .replace(/第\s*[0-9零一二三四五六七八九十百]+\s*[集期话]/g, '')
+    .replace(/[\s（(【\[]?[^）)】\]]*[）)】\]]/g, (m) => (/19|20\d{2}|国语|粤语|中字/.test(m) ? '' : m))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40);
+}
+
 const DEFAULT_SETTINGS: Settings = {
   volume: 80,
   adSkipEnabled: true,
   subAdFilter: true,
-  adManualSkipSecs: 0,
+  checkUpdateOnStart: true,
+  skippedUpdateVersion: '',
   bufferPreset: 'balanced',
   bufferWaitSecs: 2,
   cdnAccelEnabled: true,
   dnsMode: 'best',
+  playerMode: 'window',
+  customPlayerPath: '',
+  customPlayerArgs: '{url}',
 };
 
 interface SourcesFileData {
   version: 1;
   subscriptions: SourceSubscription[];
-  /** 被单独停用的站点 uid（`${subId}::${localKey}`）。 */
+  /** 被站点开关关闭的站点 uid（`${subId}::${localKey}`）。默认空数组 = 全部站点开启。 */
   disabledSites: string[];
+  /** 历史兼容字段：旧版“单选站点”模式下记录的唯一站点，现已不再使用（保留读取以兼容旧数据文件）。 */
+  activeSiteUid?: string;
   migratedLegacy: boolean;
 }
 
@@ -166,6 +183,13 @@ export class Store {
     const disabledSites = Array.isArray(data?.disabledSites)
       ? data.disabledSites.filter((x): x is string => typeof x === 'string')
       : [];
+    // 同一时间只启用一个订阅源：兼容旧数据里同时开启多个源的情况，仅保留第一个开启的源
+    const enabledSubs = cleanSubs.filter((s) => s.enabled);
+    if (enabledSubs.length > 1) {
+      const keep = enabledSubs[0];
+      for (const s of cleanSubs) s.enabled = s === keep;
+      writeJsonFile(this.sourcesFile(), { version: 1, subscriptions: cleanSubs, disabledSites, migratedLegacy: true });
+    }
     return { version: 1, subscriptions: cleanSubs, disabledSites, migratedLegacy: true };
   }
 
@@ -209,7 +233,12 @@ export class Store {
       }
     });
 
-    if (added.length) this.writeSourcesData(data);
+    if (added.length) {
+      // 和 TVBox 一样同一时间只启用一个订阅源：新添加的源自动启用并关闭其它源
+      const newestId = added[added.length - 1].id;
+      for (const s of data.subscriptions) s.enabled = s.id === newestId;
+      this.writeSourcesData(data);
+    }
     return { added, skipped, subscriptions: data.subscriptions };
   }
 
@@ -218,7 +247,14 @@ export class Store {
     const target = data.subscriptions.find((s) => s.id === id);
     if (!target) throw new Error('找不到指定的订阅源，可能已被删除');
     if (typeof patch.name === 'string' && patch.name.trim()) target.name = patch.name.trim().slice(0, 40);
-    if (typeof patch.enabled === 'boolean') target.enabled = patch.enabled;
+    if (typeof patch.enabled === 'boolean') {
+      // 同一时间只启用一个订阅源：开启某个源时自动关闭其它源
+      if (patch.enabled) {
+        for (const other of data.subscriptions) other.enabled = other.id === id;
+      } else {
+        target.enabled = false;
+      }
+    }
     this.writeSourcesData(data);
     return data.subscriptions;
   }
@@ -227,6 +263,7 @@ export class Store {
     const data = this.readSourcesData();
     data.subscriptions = data.subscriptions.filter((s) => s.id !== id);
     data.disabledSites = data.disabledSites.filter((uid) => !uid.startsWith(`${id}::`));
+    delete data.activeSiteUid;
     this.writeSourcesData(data);
     rmSync(this.sourceCacheFile(id), { force: true });
     return data.subscriptions;
@@ -336,5 +373,67 @@ export class Store {
     const all = this.readFavorites().filter((f) => f.id !== id);
     writeJsonFile(this.favoritesFile(), all);
     return this.listFavorites();
+  }
+
+  private introOutroFile(): string {
+    return path.join(dataDir(), 'intro-outro.json');
+  }
+
+  private readIntroOutro(): Record<string, IntroOutroItem> {
+    const raw = readJsonFile<Record<string, IntroOutroItem>>(this.introOutroFile(), {});
+    return raw && typeof raw === 'object' ? raw : {};
+  }
+
+  getIntroOutro(vodName?: string): IntroOutroItem | null {
+    const key = normalizePlayTitle(vodName);
+    if (!key) return null;
+    const item = this.readIntroOutro()[key];
+    return item ?? null;
+  }
+
+  /** 按剧名记录/更新片头结束点与片尾开始点；传 null 表示清除对应项，两项都清空则删除该剧记录 */
+  setIntroOutro(
+    vodName: string | undefined,
+    patch: { introEnd?: number | null; outroStart?: number | null },
+  ): IntroOutroItem {
+    const label = String(vodName || '').trim().slice(0, 60);
+    const key = normalizePlayTitle(vodName) || label || 'unknown';
+    const map = this.readIntroOutro();
+    const prev = map[key];
+    const next: IntroOutroItem = {
+      key,
+      label: label || prev?.label || key,
+      introEnd: prev?.introEnd,
+      outroStart: prev?.outroStart,
+      updatedAt: Date.now(),
+    };
+    if (patch.introEnd !== undefined) {
+      next.introEnd = patch.introEnd == null || patch.introEnd <= 0 ? undefined : Math.min(3 * 3600, Math.round(patch.introEnd));
+    }
+    if (patch.outroStart !== undefined) {
+      next.outroStart = patch.outroStart == null || patch.outroStart <= 0 ? undefined : Math.min(6 * 3600, Math.round(patch.outroStart));
+    }
+    if (!next.introEnd && !next.outroStart) {
+      delete map[key];
+    } else {
+      map[key] = next;
+    }
+    writeJsonFile(this.introOutroFile(), map);
+    return next;
+  }
+
+  listIntroOutro(): IntroOutroItem[] {
+    return Object.values(this.readIntroOutro()).sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  clearIntroOutro(key?: string): IntroOutroItem[] {
+    if (!key) {
+      writeJsonFile(this.introOutroFile(), {});
+      return [];
+    }
+    const map = this.readIntroOutro();
+    delete map[key];
+    writeJsonFile(this.introOutroFile(), map);
+    return this.listIntroOutro();
   }
 }

@@ -47,15 +47,15 @@ export default function SearchPage({
   onOpenSettings,
 }: SearchPageProps): React.JSX.Element {
   const [history, setHistory] = useState<string[]>([]);
-  const [sourceFilter, setSourceFilter] = useState('');
 
   useEffect(() => {
     setHistory(loadSearchHistory());
   }, []);
 
-  // 搜索成功后把关键词记入本地历史（仅用于展示最近搜索）。
+  // 首次拿到该关键词的搜索结果时记入本地历史（流式更新期间不重复写入、不重置筛选）。
+  const hasResult = Boolean(result);
   useEffect(() => {
-    if (!keyword || !result) return;
+    if (!keyword || !hasResult) return;
     setHistory((prev) => {
       const next = [keyword, ...prev.filter((k) => k !== keyword)].slice(0, 12);
       try {
@@ -65,20 +65,14 @@ export default function SearchPage({
       }
       return next;
     });
-    setSourceFilter('');
-  }, [keyword, result]);
+  }, [keyword, hasResult]);
 
   const submit = (value: string): void => {
     const kw = value.trim();
     if (kw) onSearch(kw);
   };
 
-  const groups = (result?.groups ?? [])
-    .map((g) => ({
-      ...g,
-      sources: sourceFilter ? g.sources.filter((s) => s.siteKey === sourceFilter) : g.sources,
-    }))
-    .filter((g) => g.sources.length > 0);
+  const groups = result?.groups ?? [];
 
   const sitesWithHits = new Map<string, { siteName: string; count: number }>();
   if (result) {
@@ -90,6 +84,7 @@ export default function SearchPage({
       }
     }
   }
+  const hitSiteLabel = sitesWithHits.size === 1 ? `「${[...sitesWithHits.values()][0].siteName}」` : '';
 
   return (
     <div className="search-page">
@@ -104,7 +99,7 @@ export default function SearchPage({
         <input
           value={input}
           onChange={(e) => onInputChange(e.target.value)}
-          placeholder="输入片名、剧名或关键词，回车同时搜索所有可用站点"
+          placeholder="输入片名、剧名或关键词，回车搜索当前订阅源"
           spellCheck={false}
           autoFocus
         />
@@ -140,7 +135,7 @@ export default function SearchPage({
             </div>
           </div>
           <div className="search-tip">
-            聚合搜索会并发查询所有已开启订阅中支持搜索的站点，结果边搜边出、同名自动合并，并列出所有命中的来源站点。
+            搜索使用当前启用订阅源下所有已开启且支持搜索的站点（和 TVBox 一样同一时间只启用一个订阅源），可在「设置与源」中随时切换；结果边搜边出。
           </div>
         </div>
       )}
@@ -149,12 +144,8 @@ export default function SearchPage({
         <div className="search-status">
           <Loader2 size={18} className="spin" />
           <span>
-            正在跨源聚合搜索「{keyword}」…
-            {progress && progress.total > 0
-              ? ` 已完成 ${progress.completed}/${progress.total} 个站点，实时命中 ${result?.groups.length ?? 0} 部`
-              : result
-                ? ` 已实时命中 ${result.groups.length} 部`
-                : ''}
+            正在搜索「{keyword}」…
+            {result ? ` 已实时找到 ${result.groups.length} 部` : ' 正在查询当前订阅源…'}
           </span>
         </div>
       )}
@@ -166,45 +157,35 @@ export default function SearchPage({
         </div>
       )}
 
-      {!searching && result && (
+      {result && (
         <>
-          <div className="search-status line">
-            <span>
-              「{keyword}」共找到 <b>{result.groups.length}</b> 部结果（来自 {sitesWithHits.size} 个站点），耗时{' '}
-              {(result.elapsedMs / 1000).toFixed(1)} 秒
-              {onOpenSettings && (
-                <button type="button" className="link-btn" style={{ marginLeft: 10 }} onClick={onOpenSettings}>
-                  管理参与搜索的源
-                </button>
-              )}
-            </span>
-            {sitesWithHits.size > 0 && (
-              <div className="chips small">
-                <button
-                  type="button"
-                  className={`chip ${sourceFilter === '' ? 'active' : ''}`}
-                  onClick={() => setSourceFilter('')}
-                >
-                  全部来源（{sitesWithHits.size}）
-                </button>
-                {[...sitesWithHits.entries()].map(([key, info]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    className={`chip ${sourceFilter === key ? 'active' : ''}`}
-                    onClick={() => setSourceFilter(key)}
-                  >
-                    {info.siteName}（{info.count}）
+          {(result.groups.length > 0 || !searching) && (
+            <div className="search-status line">
+              <span>
+                {searching ? (
+                  <>
+                    已实时找到 <b>{result.groups.length}</b> 部结果，正在搜索其它站点…
+                  </>
+                ) : (
+                  <>
+                    「{keyword}」在{hitSiteLabel}共找到 <b>{result.groups.length}</b> 部结果，耗时{' '}
+                    {(result.elapsedMs / 1000).toFixed(1)} 秒
+                  </>
+                )}
+                {onOpenSettings && (
+                  <button type="button" className="link-btn" style={{ marginLeft: 10 }} onClick={onOpenSettings}>
+                    切换订阅源
                   </button>
-                ))}
-              </div>
-            )}
-          </div>
+                )}
+              </span>
+            </div>
+          )}
 
           {result.errors.length > 0 && (
             <details className="search-errors">
               <summary>
-                <AlertTriangle size={14} /> {result.errors.length} 个站点搜索失败（点击查看详情）
+                <AlertTriangle size={14} /> {result.errors.length > 1 ? `${result.errors.length} 个站点搜索失败` : '搜索失败'}
+                （点击查看详情）
               </summary>
               <ul>
                 {result.errors.map((e, i) => (
@@ -217,23 +198,21 @@ export default function SearchPage({
           )}
 
           {groups.length === 0 ? (
-            <div className="empty-state small">
-              <div className="empty-title">
-                {result.groups.length === 0 ? '没有找到相关内容' : '当前来源筛选下没有结果'}
-              </div>
-              <div className="empty-desc">
-                {result.groups.length === 0
-                  ? '换一个关键词试试；也可以去「设置与源」开启更多订阅源或站点后再搜。'
-                  : '点击上方「全部来源」查看其他站点的结果。'}
-              </div>
-              {result.groups.length === 0 && onOpenSettings && (
-                <div className="empty-actions" style={{ marginTop: 12 }}>
-                  <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenSettings}>
-                    去开启更多源
-                  </button>
+            searching ? null : (
+              <div className="empty-state small">
+                <div className="empty-title">没有找到相关内容</div>
+                <div className="empty-desc">
+                  换一个关键词试试；也可以去「设置与源」切换到其它影视站点后再搜。
                 </div>
-              )}
-            </div>
+                {result.groups.length === 0 && onOpenSettings && (
+                  <div className="empty-actions" style={{ marginTop: 12 }}>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenSettings}>
+                      切换订阅源
+                    </button>
+                  </div>
+                )}
+              </div>
+            )
           ) : (
             <div className="search-groups">
               {groups.map((g) => {

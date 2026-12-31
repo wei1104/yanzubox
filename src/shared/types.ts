@@ -239,6 +239,18 @@ export interface ResolvedPlay {
   danmaku?: string;
   startAt?: number;
   raw?: unknown;
+  /** 已交给自定义外部播放器启动，主窗口不显示内置播放条 */
+  external?: boolean;
+}
+
+export type PlayerMode = 'embed' | 'window' | 'custom';
+
+/** 内嵌播放时页面内视频区域的 CSS/DIP 矩形（相对主窗口内容区左上角）；mpv 子窗口再按显示器缩放换算为物理像素 */
+export interface EmbedRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface PlayerTrack {
@@ -290,14 +302,18 @@ export interface PlayerState {
   subDelay?: number;
   /** 最近一次播放到达片尾的时间戳（用于主窗口自动连播下一集） */
   endedAt?: number;
-  /** 最近一次自动跳过片头广告的信息（可撤销） */
+  /** 最近一次自动跳过广告的信息（可撤销） */
   adSkip?: { from: number; to: number; reason: string; ts: number };
+  /** 当前剧集已设置的片头结束 / 片尾开始秒数（由主进程同步，供自动跳片尾与界面显示） */
+  introOutro?: IntroOutroValues;
   /** 后台 OCR 片头广告扫描是否进行中 */
   adScanning?: boolean;
   /** 当前生效的卡顿恢复缓冲秒数 */
   bufferWait?: number;
   /** 当前视频是否经过本地 CDN/DNS 加速代理 */
   cdnProxied?: boolean;
+  /** 当前画面是否内嵌在软件主窗口中播放 */
+  embedded?: boolean;
 }
 
 /** mpv 独立窗口内发起的跨窗口请求（上一集 / 下一集等） */
@@ -413,12 +429,14 @@ export interface Settings {
   pan115Cookie?: string;
   /** 移动云盘 Base64 凭据（pc:account:token 编码）。 */
   mcloudToken?: string;
-  /** 智能去广告：OCR 识别片头博彩/卖货推广并自动跳过 */
+  /** 智能去广告：后台离线 OCR 识别剧集画面里的博彩/卖货广告并自动跳过 */
   adSkipEnabled?: boolean;
   /** 字幕广告过滤（隐藏含博彩/卖货词的字幕行） */
   subAdFilter?: boolean;
-  /** 全局片头手动跳过秒数（0 表示不强制跳） */
-  adManualSkipSecs?: number;
+  /** 启动时自动检查 GitHub 更新（默认开启） */
+  checkUpdateOnStart?: boolean;
+  /** 用户选择「暂不更新」时忽略的版本号 */
+  skippedUpdateVersion?: string;
   /** 缓冲档位：fast / balanced / stable / deep / custom */
   bufferPreset?: BufferPresetSetting;
   /** 自定义卡顿恢复缓冲秒数（bufferPreset 为 custom 时生效） */
@@ -427,6 +445,12 @@ export interface Settings {
   cdnAccelEnabled?: boolean;
   /** DNS 模式：best(优选最快节点) / aliyun / tencent / system */
   dnsMode?: DnsMode;
+  /** 播放方式：embed(主窗口内嵌) / window(独立 mpv 窗口) / custom(自选外部播放器) */
+  playerMode?: PlayerMode;
+  /** 自选外部播放器可执行文件路径 */
+  customPlayerPath?: string;
+  /** 自选外部播放器启动参数模板（支持 {url} {title} {episode}） */
+  customPlayerArgs?: string;
 }
 
 export type BufferPresetSetting = 'fast' | 'balanced' | 'stable' | 'deep' | 'custom';
@@ -439,6 +463,52 @@ export interface AdSkipMemoryItem {
   source: string;
   updatedAt: number;
   reason: string;
+}
+
+/** 片头片尾跳过记忆（在 mpv 播放器中点击「片头」「片尾」按当前播放时间记录） */
+export interface IntroOutroItem {
+  key: string;
+  label: string;
+  /** 片头结束时间（秒）：每集起播自动跳到该时间 */
+  introEnd?: number;
+  /** 片尾开始时间（秒）：播放到该时间自动切下一集 */
+  outroStart?: number;
+  updatedAt: number;
+}
+
+export interface IntroOutroValues {
+  introEnd?: number;
+  outroStart?: number;
+}
+
+export type UpdateState =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'error';
+
+export interface UpdateStatus {
+  state: UpdateState;
+  currentVersion: string;
+  latestVersion?: string;
+  releaseName?: string;
+  notes?: string;
+  htmlUrl?: string;
+  assetName?: string;
+  assetSize?: number;
+  downloadedBytes?: number;
+  progress?: number;
+  /** 已发布的安装包能否直接下载覆盖安装（需要 setup.exe 资产） */
+  canInstall?: boolean;
+  /** 自动检查时命中用户选择「暂不更新」的版本，不自动弹出提示 */
+  suppressed?: boolean;
+  message?: string;
+  error?: string;
+  at: number;
 }
 
 export interface AcceleratorStats {

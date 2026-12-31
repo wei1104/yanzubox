@@ -14,7 +14,7 @@ import {
   type ResolvedBufferConfig,
 } from '../shared/player-format';
 import { buildSubtitleAdJsre } from '../shared/ad-rules';
-import type { PlayMeta, PlayerState } from '../shared/types';
+import type { EmbedRect, IntroOutroValues, PlayMeta, PlayerState } from '../shared/types';
 
 /**
  * 独立播放窗口：mpv 以 sidecar 方式启动，自带窗口与 OSD 控制条；
@@ -31,10 +31,16 @@ export interface PlayerInit {
   bufferConfig?: ResolvedBufferConfig;
   subAdFilter?: boolean;
   cdnProxied?: boolean;
+  /** 软件内嵌播放：宿主窗口 HWND（来自 Electron BrowserWindow.getNativeWindowHandle） */
+  embedHwnd?: number;
+  /** 内嵌播放时主窗口内的视频区域（物理像素，相对宿主客户区） */
+  embedRect?: EmbedRect;
+  /** 当前剧集已设置的片头结束 / 片尾开始时间（秒） */
+  introOutro?: IntroOutroValues;
 }
 
 type Listener = (state: PlayerState) => void;
-type ActionListener = (action: string) => void;
+type ActionListener = (action: string, payload?: { seconds?: number }) => void;
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -121,6 +127,7 @@ function emptyState(): PlayerState {
     ontop: false,
     loopFile: false,
     aspectOverride: 'no',
+    embedded: false,
   };
 }
 
@@ -152,6 +159,11 @@ export class MpvPlayer {
   private eofNotified = false;
   private bufferConfig: ResolvedBufferConfig = resolveBufferConfig('balanced');
   private subAdFilter = true;
+  private introOutro: IntroOutroValues = {};
+  private connectEpoch = 0;
+  /** 当前 mpv 进程是否以内嵌模式运行；用于判断切换播放方式时需要重启进程 */
+  private embeddedHwnd: number | null = null;
+  private embedRect: EmbedRect | null = null;
 
   onState(listener: Listener): () => void {
     this.listeners.add(listener);
@@ -208,8 +220,17 @@ export class MpvPlayer {
       '--volume=' + String(Math.max(0, Math.min(100, Math.round(init.volume ?? 80)))),
       `--input-ipc-server=${this.pipePath}`,
     ];
-    const cfgDir = mpvConfigDir();
-    if (existsSync(path.join(cfgDir, 'mpv.conf'))) args.push(`--config-dir=${cfgDir}`);
+    if (init.embedHwnd) {
+      // 软件内嵌播放：mpv 渲染到专用透明宿主子窗口里；不加载 uosc/portable_config，
+      // 由主界面自己的播放条提供全部控制，并禁用 mpv 自带的鼠标/键盘快捷键避免误触。
+      args.push('--no-config', `--wid=${init.embedHwnd}`, '--input-default-bindings=no');
+      if (init.embedRect) {
+        args.push(`--geometry=${this.formatEmbedGeometry(init.embedRect)}`);
+      }
+    } else {
+      const cfgDir = mpvConfigDir();
+      if (existsSync(path.join(cfgDir, 'mpv.conf'))) args.push(`--config-dir=${cfgDir}`);
+    }
     try {
       const userData = app.getPath('userData');
       const cacheDir = path.join(userData, 'mpv-cache');
@@ -223,16 +244,18 @@ export class MpvPlayer {
     } catch {
       // 测试环境 userData 不可用时不强制设置缓存目录
     }
-    try {
-      const work = screen.getPrimaryDisplay().workArea;
-      const w = Math.max(960, Math.min(1600, Math.round(work.width * 0.7)));
-      const h = Math.max(540, Math.min(Math.round(work.height * 0.78), Math.round((w * 9) / 16)));
-      const fw = Math.min(Math.round(work.width * 0.88), Math.round((h * 16) / 9));
-      const x = work.x + Math.round((work.width - fw) / 2);
-      const y = work.y + Math.round((work.height - h) / 2);
-      args.push(`--geometry=${fw}x${h}+${x}+${y}`);
-    } catch {
-      // screen may be unavailable before app ready in tests; mpv picks its default size.
+    if (!init.embedHwnd) {
+      try {
+        const work = screen.getPrimaryDisplay().workArea;
+        const w = Math.max(960, Math.min(1600, Math.round(work.width * 0.7)));
+        const h = Math.max(540, Math.min(Math.round(work.height * 0.78), Math.round((w * 9) / 16)));
+        const fw = Math.min(Math.round(work.width * 0.88), Math.round((h * 16) / 9));
+        const x = work.x + Math.round((work.width - fw) / 2);
+        const y = work.y + Math.round((work.height - h) / 2);
+        args.push(`--geometry=${fw}x${h}+${x}+${y}`);
+      } catch {
+        // screen may be unavailable before app ready in tests; mpv picks its default size.
+      }
     }
     if (this.subAdFilter) {
       args.push('--sub-filter-regex-plain=yes');
@@ -266,14 +289,39 @@ export class MpvPlayer {
     return out;
   }
 
+  private formatEmbedGeometry(rect: EmbedRect): string {
+    const w = Math.max(160, Math.round(rect.width));
+    const h = Math.max(90, Math.round(rect.height));
+    return `${w}x${h}+${Math.round(rect.x)}+${Math.round(rect.y)}`;
+  }
+
+  /** 主界面布局变化时同步更新内嵌 mpv 子窗口的位置与尺寸 */
+  setEmbedRect(rect: EmbedRect | null): void {
+    if (!rect) return;
+    this.embedRect = rect;
+    if (!this.embeddedHwnd) return;
+    // 属性写入会在连接建立前被暂存到 embedRect，afterConnect 时补发
+    if (this.socket && !this.socket.destroyed) this.command(['set_property', 'geometry', this.formatEmbedGeometry(rect)]);
+  }
+
   async play(init: PlayerInit): Promise<void> {
     if (this.disposed) throw new Error('播放器已关闭');
     this.bufferConfig = init.bufferConfig ?? resolveBufferConfig('balanced');
     this.subAdFilter = init.subAdFilter !== false;
-    const sameProcess = this.proc && this.proc.exitCode === null;
+    this.introOutro = init.introOutro ?? {};
+    const embedHwnd = init.embedHwnd ?? null;
+    if (this.proc && this.proc.exitCode === null && (this.embeddedHwnd ?? null) !== embedHwnd) {
+      // 内嵌 / 独立窗口方式切换时必须重启 mpv 进程：--wid 只能在启动时决定
+      this.stop();
+    }
+    const sameProcess = this.proc && this.proc.exitCode === null && (this.embeddedHwnd ?? null) === embedHwnd;
     if (!sameProcess) {
+      this.embeddedHwnd = embedHwnd;
+      this.embedRect = init.embedRect ?? null;
       this.pipePath = `\\\\.\\pipe\\yanzubox-mpv-${process.pid}-${++this.seq}`;
       this.startProcess(init);
+    } else if (init.embedRect) {
+      this.setEmbedRect(init.embedRect);
     }
     this.fileLoaded = false;
     this.eofNotified = false;
@@ -298,8 +346,10 @@ export class MpvPlayer {
       endedAt: undefined,
       adSkip: undefined,
       adScanning: false,
+      introOutro: { ...this.introOutro },
       bufferWait: this.bufferConfig.wait,
       cdnProxied: Boolean(init.cdnProxied),
+      embedded: Boolean(embedHwnd),
       width: undefined,
       height: undefined,
       tracks: [],
@@ -310,6 +360,7 @@ export class MpvPlayer {
       this.command(['set_property', 'options/force-media-title', title]);
       this.applyBufferConfig();
       this.applySubAdFilter();
+      this.applyIntroOutro();
       this.send(['loadfile', init.url, 'replace']);
     } catch (e) {
       this.emit({ buffering: false, playing: false, error: (e as Error).message });
@@ -358,6 +409,7 @@ export class MpvPlayer {
   }
 
   private cleanupSocket(): void {
+    this.connectEpoch++;
     if (this.connectTimer) {
       clearTimeout(this.connectTimer);
       this.connectTimer = null;
@@ -373,8 +425,13 @@ export class MpvPlayer {
     if (this.socket && !this.socket.destroyed) return Promise.resolve();
     if (this.connectPromise) return this.connectPromise;
     this.connectDeadline = Date.now() + 10_000;
+    const epoch = this.connectEpoch;
     this.connectPromise = new Promise<void>((resolve, reject) => {
       const attempt = (): void => {
+        if (epoch !== this.connectEpoch) {
+          reject(new Error('mpv 已退出'));
+          return;
+        }
         if (this.socket && !this.socket.destroyed) {
           resolve();
           return;
@@ -391,6 +448,11 @@ export class MpvPlayer {
         let settled = false;
         sock.once('connect', () => {
           settled = true;
+          if (epoch !== this.connectEpoch) {
+            sock.destroy();
+            reject(new Error('mpv 已退出'));
+            return;
+          }
           this.socket = sock;
           this.attachSocket(sock);
           this.afterConnect();
@@ -399,6 +461,10 @@ export class MpvPlayer {
         sock.once('error', () => {
           sock.destroy();
           if (!settled) {
+            if (epoch !== this.connectEpoch) {
+              reject(new Error('mpv 已退出'));
+              return;
+            }
             if (!this.proc || this.proc.exitCode !== null) {
               reject(new Error(`mpv 启动后立即退出${this.stderrTail ? `：${this.stderrTail.slice(-300)}` : ''}`));
               return;
@@ -409,7 +475,7 @@ export class MpvPlayer {
       };
       attempt();
     }).catch((e) => {
-      this.connectPromise = null;
+      if (epoch === this.connectEpoch) this.connectPromise = null;
       throw e;
     });
     return this.connectPromise;
@@ -444,6 +510,26 @@ export class MpvPlayer {
     this.command(['set_property', 'volume', Math.max(0, Math.min(100, Math.round(this.state.volume)))]);
     this.applyBufferConfig();
     this.applySubAdFilter();
+    this.applyIntroOutro();
+    if (this.embeddedHwnd && this.embedRect) {
+      this.command(['set_property', 'geometry', this.formatEmbedGeometry(this.embedRect)]);
+    }
+  }
+
+  private applyIntroOutro(): void {
+    // 供 mpv 窗口脚本展示当前片头/片尾设置（0 表示未设置）
+    this.command(['set_property', 'user-data/yanzu/intro-end', Math.max(0, Math.round(Number(this.introOutro.introEnd) || 0))]);
+    this.command(['set_property', 'user-data/yanzu/outro-start', Math.max(0, Math.round(Number(this.introOutro.outroStart) || 0))]);
+  }
+
+  /** 主进程记录新的片头/片尾时间后，同步给 mpv 展示并推送给主界面 */
+  setIntroOutro(values: IntroOutroValues): void {
+    this.introOutro = {
+      introEnd: values.introEnd && values.introEnd > 0 ? Math.round(values.introEnd) : undefined,
+      outroStart: values.outroStart && values.outroStart > 0 ? Math.round(values.outroStart) : undefined,
+    };
+    this.applyIntroOutro();
+    this.emit({ introOutro: { ...this.introOutro } });
   }
 
   private applyBufferConfig(): void {
@@ -455,8 +541,12 @@ export class MpvPlayer {
   }
 
   private applySubAdFilter(): void {
+    // sub-filter-jsre 是 mpv 的 list 属性，命令接口要整体替换，用 change-list 避免追加。
     this.command(['set_property', 'sub-filter-regex-plain', this.subAdFilter]);
-    this.command(['set_property', 'sub-filter-jsre', this.subAdFilter ? buildSubtitleAdJsre() : []]);
+    this.command(['change-list', 'sub-filter-jsre', 'clr', '']);
+    if (this.subAdFilter) {
+      for (const re of buildSubtitleAdJsre()) this.command(['change-list', 'sub-filter-jsre', 'append', re]);
+    }
   }
 
   setBufferConfig(cfg: ResolvedBufferConfig): void {
@@ -816,11 +906,12 @@ export class MpvPlayer {
     this.lastActionRaw = data;
     this.command(['set_property', 'user-data/yanzu/request', '']);
     try {
-      const parsed = JSON.parse(data) as { action?: string };
+      const parsed = JSON.parse(data) as { action?: string; seconds?: number };
       if (parsed.action) {
+        const payload = { seconds: Number(parsed.seconds) || undefined };
         for (const l of this.actionListeners) {
           try {
-            l(String(parsed.action));
+            l(String(parsed.action), payload);
           } catch {
             // ignore listener errors
           }
@@ -849,6 +940,8 @@ export class MpvPlayer {
     this.proc = null;
     this.connectPromise = null;
     this.fileLoaded = false;
+    this.embeddedHwnd = null;
+    this.embedRect = null;
     this.emit({ ...emptyState(), volume: this.state.volume });
   }
 
@@ -856,6 +949,8 @@ export class MpvPlayer {
     this.disposed = true;
     this.listeners.clear();
     this.actionListeners.clear();
+    this.embeddedHwnd = null;
+    this.embedRect = null;
     if (this.proc) {
       try {
         this.command(['quit']);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   AudioLines,
@@ -43,6 +43,10 @@ export interface PlayerBarProps {
   onStepEpisode?: (delta: number) => void;
   hasPrev?: boolean;
   hasNext?: boolean;
+  /** 内嵌播放时主窗口是否处于全屏（覆盖任务栏） */
+  fullscreen?: boolean;
+  /** 内嵌播放时切换主窗口全屏 */
+  onToggleFullscreen?: () => void;
   showToast: (text: string, kind?: 'info' | 'error') => void;
 }
 
@@ -66,6 +70,8 @@ export default function PlayerBar({
   onStepEpisode,
   hasPrev = false,
   hasNext = false,
+  fullscreen = false,
+  onToggleFullscreen,
   showToast,
 }: PlayerBarProps): React.JSX.Element {
   const [volume, setVolume] = useState(player.volume);
@@ -81,6 +87,64 @@ export default function PlayerBar({
   const seekRef = useRef<HTMLDivElement | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
+  const [barHidden, setBarHidden] = useState(false);
+  const hideTimerRef = useRef<number | null>(null);
+
+  // 内嵌播放时控制栏自动隐藏：鼠标静止数秒后收起，移动鼠标 / 点击 / 按键立即唤醒。
+  // 隐藏只改透明度与交互（不位移），保证视频宿主窗口的区域矩形保持稳定、不反复缩放画面。
+  const embedded = Boolean(player.embedded);
+  const autoHideEnabled =
+    embedded && player.playing && !player.paused && !player.error && pop === null && seekDrag === null;
+
+  useEffect(() => {
+    if (hideTimerRef.current) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+    if (!autoHideEnabled) {
+      setBarHidden(false);
+      return;
+    }
+    let disposed = false;
+    let lastWake = 0;
+    const arm = (delay = 3000): void => {
+      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = window.setTimeout(() => {
+        if (disposed) return;
+        // 鼠标停在控制栏上时暂不隐藏
+        if (barRef.current && barRef.current.matches(':hover')) {
+          arm(1200);
+          return;
+        }
+        setBarHidden(true);
+      }, delay);
+    };
+    const wake = (): void => {
+      if (disposed) return;
+      const now = Date.now();
+      if (now - lastWake < 80) return;
+      lastWake = now;
+      setBarHidden(false);
+      arm();
+    };
+    arm();
+    window.addEventListener('mousemove', wake);
+    window.addEventListener('pointerdown', wake);
+    window.addEventListener('keydown', wake);
+    // 鼠标落在 mpv 视频子窗口上时由主进程轮询光标位置后转发活动事件
+    const offActivity = api.onPlayerActivity(wake);
+    return () => {
+      disposed = true;
+      if (hideTimerRef.current) {
+        window.clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+      window.removeEventListener('mousemove', wake);
+      window.removeEventListener('pointerdown', wake);
+      window.removeEventListener('keydown', wake);
+      offActivity();
+    };
+  }, [autoHideEnabled]);
 
   useEffect(() => {
     setVolume(player.volume);
@@ -192,7 +256,7 @@ export default function PlayerBar({
   const activeRoute = routes[activeRouteIndex];
 
   return (
-    <div ref={barRef} className={`player-bar pb-bar ${player.error ? 'has-error' : ''}`}>
+    <div ref={barRef} className={`player-bar pb-bar ${player.error ? 'has-error' : ''}${barHidden && autoHideEnabled ? ' auto-hidden' : ''}`}>
       {/* 进度条 */}
       <div className="pb-seek-row">
         <span className="pb-time">{formatTime(displayPos)}</span>
@@ -285,7 +349,7 @@ export default function PlayerBar({
                   <span className="pb-badge net" title="已通过本地 CDN/DNS 优选加速">CDN加速</span>
                 )}
                 {player.adScanning && (
-                  <span className="pb-badge muted" title="后台正在离线识别片头是否有博彩或卖货推广广告">
+                  <span className="pb-badge muted" title="后台正在离线识别剧集画面中是否有博彩或卖货推广广告">
                     <Loader2 size={10} className="spin" style={{ marginRight: 3 }} /> 去广告检测
                   </span>
                 )}
@@ -296,7 +360,7 @@ export default function PlayerBar({
                     title={`已从 ${Math.round(player.adSkip.from)}s 跳到 ${Math.round(player.adSkip.to)}s，点击撤销`}
                     onClick={() => api.adSkipUndo().catch(() => undefined)}
                   >
-                    已跳片头 · 撤销
+                    已跳过广告 · 撤销
                   </button>
                 )}
               </div>
@@ -613,53 +677,25 @@ export default function PlayerBar({
               type="button"
               className={`pb-icon-btn ${pop === 'smart' || Boolean(player.adSkip) ? 'active' : ''}`}
               onClick={() => togglePop('smart')}
-              title="去广告片头跳过 / 缓冲调节"
+              title="缓冲调节 / 广告跳过撤销"
             >
               <ShieldCheck size={16} />
             </button>
             {pop === 'smart' && (
               <div className="pb-pop pb-pop-menu" style={{ width: 290 }}>
-                <div className="pb-pop-title">智能去广告 · 片头处理</div>
-                <div className="pb-sm-row">
-                  {[15, 30, 60].map((sec) => (
-                    <button
-                      key={sec}
-                      type="button"
-                      className="pb-sm-chip"
-                      onClick={() => {
-                        run({ type: 'skipIntroRelative', value: sec });
-                        showToast(`已快进跳过 ${sec} 秒`);
-                      }}
-                    >
-                      跳过 +{sec}s
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  className="pb-menu-item"
-                  onClick={() => {
-                    api.adSkipRememberCurrent()
-                      .then((r) => {
-                        showToast(`已记住片头从 ${r.seconds} 秒开始为片头正片，后续自动秒跳`);
-                        setPop(null);
-                      })
-                      .catch((e) => showToast(cleanError(e), 'error'));
-                  }}
-                >
-                  <span>把当前位置记为正片起点</span>
-                </button>
+                <div className="pb-pop-title">播放增强 · 缓冲调节</div>
                 {player.adSkip && (
-                  <button
-                    type="button"
-                    className="pb-menu-item"
-                    onClick={() => { api.adSkipUndo().catch(() => undefined); }}
-                  >
-                    <span>撤销上次片头跳过（回到 {Math.round(player.adSkip.from)}s）</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="pb-menu-item"
+                      onClick={() => { api.adSkipUndo().catch(() => undefined); }}
+                    >
+                      <span>撤销上次广告跳过（回到 {Math.round(player.adSkip.from)}s）</span>
+                    </button>
+                    <div className="pb-pop-divider" />
+                  </>
                 )}
-
-                <div className="pb-pop-divider" />
                 <div className="pb-pop-title">卡顿缓冲时间（立即生效）</div>
                 <div className="pb-buf-grid">
                   {(Object.keys(BUFFER_PRESETS) as BufferPresetKey[]).map((k) => {
@@ -715,22 +751,39 @@ export default function PlayerBar({
           >
             <Camera size={16} />
           </button>
-          <button
-            type="button"
-            className={`pb-icon-btn ${player.ontop ? 'active' : ''}`}
-            title={player.ontop ? '取消播放窗口置顶' : '播放窗口置顶'}
-            onClick={() => run({ type: 'ontop', value: !player.ontop })}
-          >
-            <Pin size={16} />
-          </button>
-          <button
-            type="button"
-            className="pb-icon-btn"
-            onClick={() => run({ type: 'fullscreen', value: !player.fullscreen })}
-            title={player.fullscreen ? '退出全屏' : '全屏播放'}
-          >
-            {player.fullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
-          </button>
+          {!player.embedded && (
+            <>
+              <button
+                type="button"
+                className={`pb-icon-btn ${player.ontop ? 'active' : ''}`}
+                title={player.ontop ? '取消播放窗口置顶' : '播放窗口置顶'}
+                onClick={() => run({ type: 'ontop', value: !player.ontop })}
+              >
+                <Pin size={16} />
+              </button>
+              <button
+                type="button"
+                className="pb-icon-btn"
+                onClick={() => run({ type: 'fullscreen', value: !player.fullscreen })}
+                title={player.fullscreen ? '退出全屏' : '全屏播放'}
+              >
+                {player.fullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+              </button>
+            </>
+          )}
+          {player.embedded && (
+            <button
+              type="button"
+              className={`pb-icon-btn ${fullscreen ? 'active' : ''}`}
+              onClick={() => {
+                setPop(null);
+                onToggleFullscreen?.();
+              }}
+              title={fullscreen ? '退出全屏（Esc）' : '全屏播放（覆盖任务栏）'}
+            >
+              {fullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+            </button>
+          )}
           <button
             type="button"
             className="pb-icon-btn close"
@@ -738,7 +791,7 @@ export default function PlayerBar({
               setPop(null);
               run({ type: 'stop' });
             }}
-            title="停止并关闭播放窗口"
+            title={player.embedded ? '停止内嵌播放' : '停止并关闭播放窗口'}
           >
             <X size={17} />
           </button>

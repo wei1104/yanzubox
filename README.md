@@ -18,8 +18,8 @@
 
 ### **[点此前往 Releases 下载最新版](https://github.com/wei1104/yanzubox/releases/latest)**
 
-- **安装版 `yanzubox-1.0.0-setup.exe`**（推荐）：可选安装目录、自动创建桌面快捷方式。
-- **便携版 `yanzubox-1.0.0-portable.exe`**：单文件免安装，下载后双击即可运行。
+- **安装版 `yanzubox-1.0.7-setup.exe`**（推荐）：可选安装目录、自动创建桌面快捷方式。
+- **便携版 `yanzubox-1.0.7-portable.exe`**：单文件免安装，下载后双击即可运行。
 - **首次运行提示**：安装包未购买商业代码签名，若弹出 Windows SmartScreen 蓝色提示，点击「更多信息」→「仍要运行」即可。
 - **重要：软件不内置任何影视源**。豆瓣片单首页开箱即可浏览，但要播放影片需先在「右上角齿轮设置与源 → 影视源订阅」里粘贴你自己的 TVBox 订阅地址（或 CMS 源接口），保存并开启后即可搜索点播、使用聚合搜索与去广告功能。
 
@@ -65,11 +65,11 @@
 
 ## 打包产物（`release/`）
 
-- `yanzubox-1.0.0-setup.exe`：NSIS 安装包（可选安装目录、桌面快捷方式）
-- `yanzubox-1.0.0-portable.exe`：便携版单文件 EXE
+- `yanzubox-1.0.7-setup.exe`：NSIS 安装包（可选安装目录、桌面快捷方式）
+- `yanzubox-1.0.7-portable.exe`：便携版单文件 EXE
 - `win-unpacked/yanzubox.exe`：免安装目录版
 
-包内已内置 **mpv** 与精简 **JRE 17**（`resources/jre`，45MB，由 JDK 17 `jlink` 生成），目标 Windows 机器无需另装 Java 或播放器即可运行爬虫和播放视频。
+包内已内置 **mpv** 与精简 **JRE 17**（`resources/jre`，约 31MB，由 JDK 17 `jlink` 按爬虫实际依赖裁剪生成），目标 Windows 机器无需另装 Java 或播放器即可运行爬虫和播放视频。
 
 ## 从源码克隆与运行（GitHub 仓库）
 

@@ -252,6 +252,12 @@ export class JarHostPool {
     return host;
   }
 
+  /** 提前启动一个空闲 JVM，把冷启动开销藏到用户浏览/搜索期间；实际调用前不加载爬虫类。 */
+  warmup(): void {
+    if (this.idle.length > 0 || this.live.size >= this.max) return;
+    this.idle.push(this.spawnHost());
+  }
+
   private pump(): void {
     while (this.waiters.length > 0) {
       const idle = this.idle.pop();
@@ -347,11 +353,39 @@ export function setPanCookies(cookies: Record<string, string>): void {
 let stdPool: JarHostPool | null = null;
 let wex4kPool: JarHostPool | null = null;
 const customPools = new Map<string, JarHostPool>();
+/** 用户点击详情/起播专用的短任务池：与静默聚合搜索隔离，避免被搜索任务占满后排队十几秒。 */
+const interactivePools = new Map<string, JarHostPool>();
+
+function getInteractivePool(converted: string): JarHostPool {
+  let pool = interactivePools.get(converted);
+  if (!pool) {
+    pool = new JarHostPool(converted, 1);
+    interactivePools.set(converted, pool);
+  }
+  return pool;
+}
+
+export function getStdInteractivePool(): JarHostPool {
+  const converted = existsSync(stdConvertedJar()) ? stdConvertedJar() : convertDexJar(stdJar(), 'std-spider');
+  return getInteractivePool(converted);
+}
+
+export function getWex4kInteractivePool(): JarHostPool {
+  const jar = wex4kJar();
+  if (!existsSync(jar)) throw new Error('缺少内置 4K 爬虫包 wex4k-spider.jar');
+  return getInteractivePool(jar);
+}
+
+export function getCustomInteractivePool(sourceJar: string): JarHostPool {
+  const key = createHash('sha256').update(readFileSync(sourceJar)).digest('hex').slice(0, 16);
+  return getInteractivePool(convertDexJar(sourceJar, key));
+}
 
 export function getStdPool(): JarHostPool {
   if (!stdPool) {
     const converted = existsSync(stdConvertedJar()) ? stdConvertedJar() : convertDexJar(stdJar(), 'std-spider');
-    stdPool = new JarHostPool(converted, 3);
+    // 2 个搜索宿主 + 1 个交互宿主（详情/起播），保持总宿主数不变，避免搜索占满后详情排队。
+    stdPool = new JarHostPool(converted, 2);
   }
   return stdPool;
 }
@@ -364,7 +398,7 @@ export function getWex4kPool(): JarHostPool {
   if (!wex4kPool) {
     const jar = wex4kJar();
     if (!existsSync(jar)) throw new Error('缺少内置 4K 爬虫包 wex4k-spider.jar');
-    wex4kPool = new JarHostPool(jar, 3);
+    wex4kPool = new JarHostPool(jar, 2);
   }
   return wex4kPool;
 }
@@ -373,7 +407,7 @@ export function getCustomPool(sourceJar: string): JarHostPool {
   const key = createHash('sha256').update(readFileSync(sourceJar)).digest('hex').slice(0, 16);
   let pool = customPools.get(key);
   if (!pool) {
-    pool = new JarHostPool(convertDexJar(sourceJar, key), 2);
+    pool = new JarHostPool(convertDexJar(sourceJar, key), 1);
     customPools.set(key, pool);
   }
   return pool;
@@ -410,4 +444,6 @@ export function disposeJarHosts(): void {
   customPools.clear();
   for (const p of proxyPools.values()) p.dispose();
   proxyPools.clear();
+  for (const p of interactivePools.values()) p.dispose();
+  interactivePools.clear();
 }

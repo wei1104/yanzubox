@@ -4,10 +4,13 @@ import path from 'node:path';
 import { app } from 'electron';
 import { DEFAULT_UA, fetchText } from './http';
 import {
+  getCustomInteractivePool,
   getCustomPool,
   getCustomProxyPool,
+  getStdInteractivePool,
   getStdPool,
   getStdProxyPool,
+  getWex4kInteractivePool,
   getWex4kPool,
   type JarHostPool,
 } from './jar-host';
@@ -150,13 +153,14 @@ export class SourceRuntime {
     return out;
   }
 
-  private async poolFor(site: Site): Promise<JarHostPool> {
-    if (site.support.jar === 'wex4k') return getWex4kPool();
+  private async poolFor(site: Site, interactive = false): Promise<JarHostPool> {
+    if (site.support.jar === 'wex4k') return interactive ? getWex4kInteractivePool() : getWex4kPool();
     const jarUrl = site.support.jarUrl || site.jar || '';
     if (site.support.jar === 'custom' && jarUrl) {
-      return getCustomPool(await this.downloadJar(jarUrl));
+      const sourceJar = await this.downloadJar(jarUrl);
+      return interactive ? getCustomInteractivePool(sourceJar) : getCustomPool(sourceJar);
     }
-    return getStdPool();
+    return interactive ? getStdInteractivePool() : getStdPool();
   }
 
   private async proxyPoolFor(site: Site): Promise<JarHostPool> {
@@ -194,7 +198,7 @@ export class SourceRuntime {
     const dir = path.join(app.getPath('userData'), 'data', 'jar-cache');
     mkdirSync(dir, { recursive: true });
     const key = createHash('sha1').update(rawUrl).digest('hex').slice(0, 16);
-    const file = path.join(dir, `src-${key}.jar`);
+    const file = path.join(dir, `src-${key}-${md5 || 'nomd5'}.jar`);
 
     const verify = (buf: Buffer): void => {
       if (buf.length < 1000) throw new Error('下载的爬虫包不完整');
@@ -246,7 +250,13 @@ export class SourceRuntime {
     };
   }
 
-  private async callSpider(site: Site, method: string, args: unknown[], timeoutMs: number): Promise<Record<string, any>> {
+  private async callSpider(
+    site: Site,
+    method: string,
+    args: unknown[],
+    timeoutMs: number,
+    interactive = false,
+  ): Promise<Record<string, any>> {
     const api = site.support.resolvedApi;
     if (!api) throw new Error('站点缺少可用的爬虫类');
 
@@ -255,7 +265,7 @@ export class SourceRuntime {
     const runTask = async (): Promise<string> => {
       const wait = minIntervalMs - (Date.now() - (this.apiLastAt.get(api) ?? 0));
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-      const pool = await this.poolFor(site);
+      const pool = await this.poolFor(site, interactive);
       try {
         return await pool.call(api, method, args, stringifyExt(site.ext), timeoutMs);
       } finally {
@@ -445,7 +455,7 @@ export class SourceRuntime {
       let lastErr: Error | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const data = await this.callSpider(site, 'detailContent', [[id]], 25000);
+          const data = await this.callSpider(site, 'detailContent', [[id]], 25000, true);
           const fromList = Array.isArray(data.list) ? data.list[0] : null;
           const candidate = fromList ?? (data.vod_id || data.vod_play_url || data.vod_play_from ? data : null);
           if (candidate && typeof candidate === 'object') {
@@ -479,13 +489,27 @@ export class SourceRuntime {
     if (site.support.resolvedApi === 'csp_Bili') {
       try {
         const r = await bili.biliSearch({ keyword, page: 1 }, { siteKey: site.key, siteName: site.name });
-        if (r.items.length > 0) return r.items.slice(0, 30);
+        return r.items.slice(0, 30);
       } catch (e) {
         logger.warn('bili', `${site.key} 直连搜索失败，回退爬虫：${(e as Error).message}`);
       }
     }
     const data = await this.callSpider(site, 'searchContent', [keyword, false], 22000);
     return this.normalizeList(data.list, site).slice(0, 30);
+  }
+
+  /** 搜索期间提前拉起交互专用 JVM，用户点进详情时无需再等新进程冷启动。 */
+  private warmInteractivePools(sites: Site[]): void {
+    try {
+      if (sites.some((s) => s.support.kind !== 'cms' && s.support.jar === 'wex4k')) {
+        getWex4kInteractivePool().warmup();
+      }
+      if (sites.some((s) => s.support.kind !== 'cms' && s.support.jar !== 'wex4k' && s.support.jar !== 'custom')) {
+        getStdInteractivePool().warmup();
+      }
+    } catch (e) {
+      logger.warn('pool', `预热交互爬虫宿主失败：${(e as Error).message}`);
+    }
   }
 
   async search(
@@ -502,14 +526,16 @@ export class SourceRuntime {
         s.enabled !== false &&
         s.support.supported &&
         !s.support.browseOnly &&
-        (explicit ? siteKeys!.includes(s.key) : s.searchable === 1 || s.quickSearch === 1),
+        (explicit
+          ? siteKeys!.includes(s.key)
+          : s.support.resolvedApi === 'csp_Bili' || s.searchable === 1 || s.quickSearch === 1),
     );
     const outcomes: Array<{ site: Site; items: VideoItem[] }> = [];
     const errors: SearchResult['errors'] = [];
     if (!sites.length) {
       const msg =
         this.summary.sources && this.summary.sources.length > 0
-          ? '当前没有开启且支持搜索的站点（请在「设置与源」开启订阅或站点）'
+          ? '当前未选择影视站点，或所选站点不支持搜索。请在「设置与源」中切换到一个支持搜索的站点'
           : '尚未添加可用的影视源，请先在「设置与源」添加订阅地址';
       return { groups: [], errors: [{ siteKey: '', siteName: '', message: msg }], elapsedMs: Date.now() - started };
     }
@@ -546,7 +572,9 @@ export class SourceRuntime {
       else pendingEmit = setTimeout(flush, wait);
     };
 
-    // 多源聚合搜索并发上限 8；同一爬虫类在 callSpider 内仍有串行/限速队列，池层也有宿主繁忙超时。
+    this.warmInteractivePools(sites);
+
+    // TVBox 风格单选站点：summary 中最多只有一个 enabled 站点；同爬虫类仍有限速队列，池层也有宿主繁忙超时。
     let cursor = 0;
     const worker = async (): Promise<void> => {
       while (cursor < sites.length) {
@@ -617,7 +645,7 @@ export class SourceRuntime {
       url = req.episodeUrl;
     } else {
       const timeout = site.support.jar === 'wex4k' ? 45000 : 25000;
-      const data = await this.callSpider(site, 'playerContent', [req.flag, req.episodeUrl, []], timeout);
+      const data = await this.callSpider(site, 'playerContent', [req.flag, req.episodeUrl, []], timeout, true);
       parse = Number(data.parse ?? 0) || 0;
       spiderMsg = data.msg ? String(data.msg) : '';
       url = pickPlayUrl(data.url) || pickPlayUrl(data.playUrl);

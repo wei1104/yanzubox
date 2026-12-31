@@ -168,6 +168,53 @@ export function normalizeTracks(raw: unknown): PlayerTrack[] {
   return result;
 }
 
+/**
+ * 把用户自定义的播放器参数模板拆成 spawn 参数数组。
+ * 支持 {url} / {title} / {episode} 占位符；含空格的参数用双引号或单引号包裹。
+ * 模板为空或没有包含 {url} 时自动补上 {url}（默认行为）。
+ */
+export function buildCustomPlayerArgs(
+  template: string | undefined,
+  vars: { url: string; title?: string; episode?: string },
+): string[] {
+  const raw = String(template ?? '').trim() || '{url}';
+  const tokens: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let quoted = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      quoted = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur.length > 0 || quoted) {
+        tokens.push(cur);
+        cur = '';
+        quoted = false;
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.length > 0 || quoted) tokens.push(cur);
+  const varsMap: Record<string, string> = {
+    url: vars.url || '',
+    title: vars.title || '',
+    episode: vars.episode || '',
+  };
+  const out = tokens.map((tok) => tok.replace(/\{(url|title|episode)\}/gi, (_m, k: string) => varsMap[k.toLowerCase()] ?? ''));
+  if (!out.some((a) => a === vars.url || a.includes(vars.url))) out.unshift(vars.url);
+  return out;
+}
+
 /** 解析画面比例（支持 '16:9' 或 mpv 归一化后的 '1.777778'），原始比例返回 null */
 export function parseAspectRatio(value?: string | number | null): number | null {
   if (value == null) return null;

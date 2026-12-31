@@ -1,6 +1,6 @@
 {
   "name": "yanzubox",
-  "version": "1.0.0",
+  "version": "1.0.7",
   "description": "yanzubox - Windows 桌面影视盒（豆瓣风片单 + TVBox 影视源聚合搜索 + 独立 mpv 播放器）",
   "main": "./out/main/index.js",
   "author": "yanzubox",
@@ -99,7 +99,12 @@
       },
       {
         "from": "resources/dex2jar",
-        "to": "dex2jar"
+        "to": "dex2jar",
+        "filter": [
+          "dex-tools-v2.4/lib/**/*",
+          "dex-tools-v2.4/LICENSE.txt",
+          "dex-tools-v2.4/NOTICE.txt"
+        ]
       },
       {
         "from": "resources/stdspider",
@@ -119,6 +124,11 @@
       }
     ],
     "asar": true,
+    "compression": "maximum",
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
     "win": {
       "target": [
         {

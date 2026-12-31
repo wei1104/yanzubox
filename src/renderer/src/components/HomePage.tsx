@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type {
   HistoryItem,
+  PlayQueueContext,
   PlayRequest,
   ConfigSummary,
   SearchGroup,
@@ -42,7 +43,7 @@ interface HomePageProps {
     item: VideoItem,
     sources?: Array<{ siteKey: string; siteName: string; item: VideoItem }>,
   ) => void;
-  onPlay: (req: PlayRequest) => Promise<boolean>;
+  onPlay: (req: PlayRequest, queue?: PlayQueueContext) => Promise<boolean>;
   onSearchInPage: (keyword: string) => void;
   onRefreshConfig: () => void;
   onOpenSettings?: () => void;
@@ -124,6 +125,10 @@ export default function HomePage({
   const mixSources = activeTag.mix ?? null;
   const stepSize = mixSources?.length ? MIX_PER_SOURCE : PAGE_SIZE;
 
+  const activeSource = useMemo(
+    () => (config?.sources ?? []).find((s) => s.enabled) ?? null,
+    [config?.sources],
+  );
   const playableSearchSites = useMemo(
     () =>
       (config?.sites ?? []).filter(
@@ -131,7 +136,7 @@ export default function HomePage({
           s.enabled !== false &&
           s.support.supported &&
           !s.support.browseOnly &&
-          (s.searchable === 1 || s.quickSearch === 1),
+          (s.support.resolvedApi === 'csp_Bili' || s.searchable === 1 || s.quickSearch === 1),
       ),
     [config?.sites],
   );
@@ -265,9 +270,7 @@ export default function HomePage({
         sessionRef.current = null;
         setSearchSession(null);
         onOpenDetail(first.siteKey, first.item, best.sources);
-        showToast(
-          `已通过影视源找到《${session.subject.title}》，${best.sources.length} 个来源可切换`,
-        );
+        showToast(`已通过「${first.siteName || '当前订阅源'}」找到《${session.subject.title}》`);
         return;
       }
 
@@ -284,7 +287,7 @@ export default function HomePage({
   const settleRef = useRef(settleSearch);
   settleRef.current = settleSearch;
 
-  // 订阅聚合搜索的实时进度推送
+  // 订阅当前源站点的搜索进度推送
   useEffect(() => {
     if (!searchSession || searchSession.phase !== 'searching') return;
     const reqId = searchSession.reqId;
@@ -326,9 +329,11 @@ export default function HomePage({
         groupsCount: 0,
         phase: 'error',
         related: [],
-        errorMsg: hasAnySubscriptions(config)
-          ? '当前没有已开启且支持搜索的影视站点。请在「设置与源」开启订阅源或站点开关后再试。'
-          : '你还没有添加影视源。豆瓣片单可正常浏览，但要播影片需要先添加一个影视源。',
+        errorMsg: activeSource
+          ? `当前订阅源「${activeSource.name}」下没有已开启且支持搜索的站点。请在「设置与源 → 影视站点」开启站点（或点「全部开启」），或切换其它订阅源后再试。`
+          : hasAnySubscriptions(config)
+            ? '当前未启用任何订阅源。请在「设置与源」开启一个订阅源后再试。'
+            : '你还没有添加影视源。豆瓣片单可正常浏览，但要播影片需要先添加一个影视源。',
       });
       return;
     }
@@ -392,22 +397,25 @@ export default function HomePage({
       if (!eps.length) throw new Error('该线路没有剧集');
       const ei = Math.max(0, Math.min(eps.length - 1, Number(h.episodeIndex) || 0));
       const ep = eps[ei];
-      await onPlay({
-        siteKey: h.siteKey,
-        flag: d.routes[ri].name,
-        episodeUrl: ep.url,
-        startAt: h.position > 5 ? h.position : undefined,
-        meta: {
-          vodId: String(h.vodId),
-          vodName: h.vodName,
-          vodPic: h.vodPic,
-          remarks: h.remarks,
-          routeName: d.routes[ri].name,
-          routeIndex: ri,
-          episodeName: ep.name,
-          episodeIndex: ei,
+      await onPlay(
+        {
+          siteKey: h.siteKey,
+          flag: d.routes[ri].name,
+          episodeUrl: ep.url,
+          startAt: h.position > 5 ? h.position : undefined,
+          meta: {
+            vodId: String(h.vodId),
+            vodName: h.vodName,
+            vodPic: h.vodPic,
+            remarks: h.remarks,
+            routeName: d.routes[ri].name,
+            routeIndex: ri,
+            episodeName: ep.name,
+            episodeIndex: ei,
+          },
         },
-      });
+        { detail: d, siteKey: h.siteKey, routeIndex: ri, episodeIndex: ei },
+      );
     } catch (e) {
       showToast(`续播失败：${cleanError(e)}`, 'error');
     } finally {
@@ -431,12 +439,18 @@ export default function HomePage({
             <p className="db-subtitle">豆瓣实时片单 · 点影片自动通过已开启影视源搜索播放</p>
           </div>
           <div className="db-source-status">
-            {playableSearchSites.length > 0 ? (
-              <span className="db-source-pill ok">
-                <span className="pb-dot on" /> {playableSearchSites.length} 个影视站点可搜
+            {activeSource ? (
+              <span
+                className={`db-source-pill ${playableSearchSites.length > 0 ? 'ok' : 'warn'}`}
+                title={`当前订阅源：${activeSource.name}，已开启 ${playableSearchSites.length} 个支持搜索的站点`}
+              >
+                <span className={`pb-dot ${playableSearchSites.length > 0 ? 'on' : ''}`} /> 当前源：{activeSource.name}
+                {playableSearchSites.length > 0 ? ` · ${playableSearchSites.length} 个站点可搜` : ' · 无可搜站点'}
               </span>
             ) : (
-              <span className="db-source-pill warn">暂无可用搜索源</span>
+              <span className="db-source-pill warn">
+                {hasAnySubscriptions(config) ? '未启用订阅源' : '暂无可用搜索源'}
+              </span>
             )}
             <button
               type="button"
@@ -614,9 +628,9 @@ export default function HomePage({
                   {s.isNew && <span className="db-new-badge">新</span>}
                   <div className="db-card-hover">
                     <span className="db-card-hover-btn">
-                      <Search size={15} /> 影视源搜索
+                      <Search size={15} /> 搜索当前源
                     </span>
-                    <span className="db-card-hover-sub">自动匹配同名可播源</span>
+                    <span className="db-card-hover-sub">自动匹配同名影片</span>
                   </div>
                 </div>
                 <div className="db-card-body">
@@ -658,7 +672,7 @@ export default function HomePage({
         </div>
       )}
 
-      {/* 点击豆瓣卡片后的跨影视源搜索进度 / 结果选择弹窗 */}
+      {/* 点击豆瓣卡片后的当前源搜索进度 / 结果选择弹窗 */}
       {searchSession && (
         <div
           className="modal-backdrop db-search-backdrop"
@@ -676,11 +690,11 @@ export default function HomePage({
                 <Poster pic={searchSession.subject.cover} name={searchSession.subject.title} />
               </div>
               <div className="db-sm-head-info">
-                <div className="db-sm-kicker">影视源聚合搜索</div>
+                <div className="db-sm-kicker">影视源搜索</div>
                 <h3 className="db-sm-title">《{searchSession.subject.title}》</h3>
                 <div className="db-sm-meta">
                   {searchSession.subject.rate && <span>豆瓣 {searchSession.subject.rate} 分</span>}
-                  <span>{playableSearchSites.length} 个可搜索影视站点</span>
+                  <span>当前源：{activeSource?.name || '未启用'} · {playableSearchSites.length} 个站点</span>
                 </div>
               </div>
             </div>
@@ -689,7 +703,7 @@ export default function HomePage({
               <div className="db-sm-body">
                 <div className="db-sm-status">
                   <Loader2 size={18} className="spin" />
-                  <span>正在通过你的影视源搜索播放资源…</span>
+                  <span>正在通过「{activeSource?.name || '当前订阅源'}」搜索播放资源…</span>
                 </div>
                 <div className="db-progress-track">
                   <div className="db-progress-fill" style={{ width: `${progressPct}%` }} />
@@ -697,12 +711,14 @@ export default function HomePage({
                 <div className="db-progress-meta">
                   <span>
                     {searchSession.total > 0
-                      ? `已完成 ${searchSession.completed}/${searchSession.total} 个站点`
+                      ? searchSession.completed >= searchSession.total
+                        ? '搜索完成'
+                        : `正在查询 ${searchSession.total} 个站点…`
                       : '正在连接影视站点…'}
                   </span>
-                  <span>实时命中 {searchSession.groupsCount} 组影片</span>
+                  <span>实时命中 {searchSession.groupsCount} 部影片</span>
                 </div>
-                <p className="db-sm-tip">搜到完全同名影片后会自动汇总所有来源并打开详情；也可点下方直接查看全部模糊结果。</p>
+                <p className="db-sm-tip">搜到完全同名影片后会自动打开详情；也可点下方直接查看全部结果。</p>
                 <div className="empty-actions" style={{ justifyContent: 'flex-end' }}>
                   <button type="button" className="btn btn-ghost" onClick={cancelSearch}>
                     取消
@@ -751,7 +767,7 @@ export default function HomePage({
                             {[m.group.year, m.group.typeName, m.group.remarks].filter(Boolean).join(' · ') || '点选打开详情'}
                           </div>
                         </div>
-                        <span className="db-related-count">{m.sources.length} 个来源</span>
+                        <span className="db-related-count">{first.siteName || '打开'}</span>
                         <ChevronRight size={16} className="db-related-arrow" />
                       </button>
                     );
@@ -782,11 +798,11 @@ export default function HomePage({
                   <AlertTriangle size={32} />
                   <div className="empty-title">
                     {searchSession.phase === 'empty'
-                      ? `已开启的影视源暂未收录《${searchSession.subject.title}》`
-                      : '无法通过影视源完成搜索'}
+                      ? `当前订阅源暂未收录《${searchSession.subject.title}》`
+                      : '无法完成搜索'}
                   </div>
                   <div className="empty-desc">
-                    {searchSession.errorMsg || '可以稍后再试、换用顶部搜索，或在「设置与源」开启更多订阅源。'}
+                    {searchSession.errorMsg || '可以稍后再试、换用顶部搜索，或在「设置与源」切换其它订阅源。'}
                   </div>
                 </div>
                 <div className="empty-actions" style={{ justifyContent: 'flex-end', marginTop: 14 }}>

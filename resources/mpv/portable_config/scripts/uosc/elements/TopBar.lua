@@ -259,7 +259,11 @@ function TopBar:render()
 				color = button_bg, opacity = visibility * opacity, radius = state.radius,
 			})
 
-			ass:icon(bg_ax + bg_size / 2, bg_ay + bg_size / 2, bg_size * 0.5, button.icon, {
+			-- Material Icons 的 minimize 图标在字体盒里天然偏下（横线中心在 20/24 处），
+			-- 上移图标高度的 1/3 才能与最大化/关闭按钮的图标视觉居中。
+			local icon_size = bg_size * 0.5
+			local icon_y = bg_ay + bg_size / 2 + (button.icon == 'minimize' and -icon_size / 3 or 0)
+			ass:icon(bg_ax + bg_size / 2, icon_y, icon_size, button.icon, {
 				color = button_fg,
 				border_color = button_bg,
 				opacity = visibility,

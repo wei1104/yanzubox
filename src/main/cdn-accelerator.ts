@@ -15,6 +15,7 @@ interface CacheEntry {
   buf: Buffer;
   ts: number;
   hits: number;
+  contentType: string;
 }
 
 interface UpstreamResponse {
@@ -362,6 +363,9 @@ export class CdnAccelerator {
 
       const up = await this.openUpstream(target, headers, range, req.method || 'GET');
       const upstream = up.res;
+      res.on('close', () => {
+        if (!upstream.complete) upstream.destroy();
+      });
       const status = upstream.statusCode || 200;
       const rawCt = String(upstream.headers['content-type'] || '');
       const contentLength = Number(upstream.headers['content-length'] || 0);
@@ -400,7 +404,7 @@ export class CdnAccelerator {
         !/\.m3u8($|\?)/i.test(target.pathname);
       if (canCacheSegment) {
         const body = await this.readBody(upstream, 32 * 1024 * 1024);
-        this.putSegmentCache(rawTarget, body);
+        this.putSegmentCache(rawTarget, body, rawCt || 'video/mp2t');
         const ct = rawCt || 'video/mp2t';
         res.writeHead(200, { 'Content-Type': ct, 'Content-Length': body.length, 'Accept-Ranges': 'bytes' });
         if (req.method === 'HEAD') res.end();
@@ -457,7 +461,7 @@ export class CdnAccelerator {
           return {
             status: 206,
             headers: {
-              'Content-Type': 'video/mp2t',
+              'Content-Type': entry.contentType,
               'Content-Length': slice.length,
               'Content-Range': `bytes ${start}-${end}/${total}`,
             },
@@ -468,16 +472,16 @@ export class CdnAccelerator {
     }
     return {
       status: 200,
-      headers: { 'Content-Type': 'video/mp2t', 'Content-Length': entry.buf.length, 'Accept-Ranges': 'bytes' },
+      headers: { 'Content-Type': entry.contentType, 'Content-Length': entry.buf.length, 'Accept-Ranges': 'bytes' },
       body: entry.buf,
     };
   }
 
-  private putSegmentCache(target: string, buf: Buffer): void {
+  private putSegmentCache(target: string, buf: Buffer, contentType = 'video/mp2t'): void {
     if (!buf.length || buf.length > 32 * 1024 * 1024) return;
     const old = this.segmentCache.get(target);
     if (old) this.cacheBytes -= old.buf.length;
-    this.segmentCache.set(target, { buf, ts: Date.now(), hits: 0 });
+    this.segmentCache.set(target, { buf, ts: Date.now(), hits: 0, contentType });
     this.cacheBytes += buf.length;
     // LRU 淘汰最久未访问切片
     while (this.cacheBytes > MAX_CACHE_BYTES && this.segmentCache.size > 0) {
@@ -559,9 +563,10 @@ export class CdnAccelerator {
       if (up.res.statusCode !== 200) { up.res.resume(); return; }
       const len = Number(up.res.headers['content-length'] || 0);
       if (len > 32 * 1024 * 1024) { up.res.resume(); return; }
+      const prefetchCt = String(up.res.headers['content-type'] || '');
       const body = await this.readBody(up.res, 32 * 1024 * 1024);
       if (body.subarray(0, 7).toString('utf8').trimStart().startsWith('#EXTM3U')) return;
-      this.putSegmentCache(url, body);
+      this.putSegmentCache(url, body, prefetchCt || 'video/mp2t');
       this.stats.prefetchedSegments++;
     } catch {
       // 预取失败静默忽略，mpv 真正请求时会走实时转发

@@ -1,4 +1,5 @@
-import { app, BrowserWindow, ipcMain, Menu, screen, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, screen, session, shell } from 'electron';
+import { spawn } from 'node:child_process';
 import { existsSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import type {
@@ -7,9 +8,11 @@ import type {
   FavoriteItem,
   LiveChannel,
   PlayRequest,
+  PlayerMode,
   PlayerState,
   SearchProgressEvent,
   Settings,
+  EmbedRect,
   PanAuthStatusItem,
   ManualPanCookiePatch,
 } from '../shared/types';
@@ -21,6 +24,7 @@ import {
   buildMergedSummary,
   parseSourceUrlInput,
   parseTvboxJson,
+  decodeImageMaskedConfig,
   toSummaryForRaw,
   type SourceRuntimeEntry,
 } from './subscriptions';
@@ -31,7 +35,8 @@ import { MpvPlayer } from './player';
 import { fetchDoubanSubjects } from './douban';
 import { CdnAccelerator, type DnsMode } from './cdn-accelerator';
 import { AdSkipper } from './ad-skipper';
-import { resolveBufferConfig } from '../shared/player-format';
+import { UpdateManager } from './updater';
+import { buildCustomPlayerArgs, resolveBufferConfig } from '../shared/player-format';
 import type { DoubanSubjectsQuery } from '../shared/douban';
 import { disposeJarHosts, setPanCookies } from './jar-host';
 import { LocalProxyBridge } from './proxy-bridge';
@@ -76,12 +81,18 @@ function installImageHeaders(): void {
 }
 
 let mainWindow: BrowserWindow | null = null;
+/** 内嵌播放专用的透明渲染宿主窗口（mpv --wid 挂在它下面，避免被主窗口 GPU 合成层盖住） */
+let videoHostWindow: BrowserWindow | null = null;
+/** 渲染层页面内视频区域（CSS/DIP 像素，相对主窗口内容区左上角） */
+let embedCssRect: EmbedRect | null = null;
+let embedBoundsTimer: NodeJS.Timeout | null = null;
 let store: Store;
 let runtime: SourceRuntime;
 let player: MpvPlayer;
 let proxyBridge: LocalProxyBridge | null = null;
 const accelerator = new CdnAccelerator();
 const adSkipper = new AdSkipper();
+const updater = new UpdateManager();
 let currentHistoryId = '';
 let lastProgressWrite = 0;
 let playSessionSeq = 0;
@@ -97,6 +108,269 @@ function syncPanCookiesToHost(settings: Settings): void {
     baidu: settings.baiduCookie || '',
     pan115: settings.pan115Cookie || '',
   });
+}
+
+/** Electron BrowserWindow 原生窗口句柄（Windows 下为 HWND，传给 mpv --wid 内嵌渲染）。 */
+function nativeWindowHandle(win: BrowserWindow | null): number | undefined {
+  if (!win || win.isDestroyed()) return undefined;
+  try {
+    const buf = win.getNativeWindowHandle();
+    if (!buf || buf.length < 4) return undefined;
+    return buf.length >= 8 ? Number(buf.readBigUInt64LE(0)) : buf.readUInt32LE(0);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 内嵌视频卡片与主窗口四周留白、圆角（CSS/DIP 像素），让播放器融入主界面背景 */
+const EMBED_MARGIN_X = 14;
+const EMBED_TOP_GAP = 10;
+const EMBED_BOTTOM_RESERVE = 124;
+const EMBED_RADIUS = 16;
+
+/** 内嵌播放时根据主窗口大小估算初始视频卡片区域（CSS/DIP 像素，相对内容区左上角）。 */
+function initialEmbedRect(win: BrowserWindow): EmbedRect {
+  const [cw, ch] = win.getContentSize();
+  const top = 68 + EMBED_TOP_GAP;
+  const x = EMBED_MARGIN_X;
+  return {
+    x,
+    y: top,
+    width: Math.max(320, cw - x * 2),
+    height: Math.max(180, ch - top - EMBED_BOTTOM_RESERVE),
+  };
+}
+
+/** 用多行矩形近似圆角矩形，配合 BrowserWindow.setShape 裁出视频卡片的圆角。 */
+function roundedShapeRects(width: number, height: number, radius: number): Array<{ x: number; y: number; width: number; height: number }> {
+  const w = Math.max(1, Math.round(width));
+  const h = Math.max(1, Math.round(height));
+  const r = Math.max(0, Math.min(Math.floor(Math.min(w, h) / 2), Math.round(radius)));
+  if (r <= 0) return [{ x: 0, y: 0, width: w, height: h }];
+  const rects: Array<{ x: number; y: number; width: number; height: number }> = [];
+  for (let y = 0; y < r; y++) {
+    const dy = r - y - 0.5;
+    const dx = Math.round(r - Math.sqrt(Math.max(0, r * r - dy * dy)));
+    rects.push({ x: dx, y, width: Math.max(1, w - dx * 2), height: 1 });
+  }
+  rects.push({ x: 0, y: r, width: w, height: Math.max(1, h - r * 2) });
+  for (let y = 0; y < r; y++) {
+    const dy = y + 0.5;
+    const dx = Math.round(r - Math.sqrt(Math.max(0, r * r - dy * dy)));
+    rects.push({ x: dx, y: h - r + y, width: Math.max(1, w - dx * 2), height: 1 });
+  }
+  return rects;
+}
+
+function applyHostShape(host: BrowserWindow, width: number, height: number): void {
+  try {
+    host.setShape(roundedShapeRects(width, height, EMBED_RADIUS));
+  } catch {
+    // 某些环境 setShape 不可用时退回普通矩形窗口
+  }
+}
+
+let activityTimer: NodeJS.Timeout | null = null;
+let lastCursorPoint = { x: 0, y: 0 };
+let lastFullscreenState = false;
+
+/** 同步主窗口全屏状态给渲染层（无边框窗口的 enter-full-screen 事件在部分 Windows 环境不可靠，改由几何事件兜底检测）。 */
+function syncFullscreenState(): void {
+  const cur = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen());
+  if (cur === lastFullscreenState) return;
+  lastFullscreenState = cur;
+  sendToRenderer('win:fullscreen', cur);
+}
+
+/**
+ * 内嵌播放时视频画面由 mpv 子窗口覆盖，鼠标在视频区移动时渲染层收不到事件；
+ * 这里轻量轮询系统光标位置，光标在主窗口内移动就通知渲染层唤醒底部控制栏。
+ */
+function startVideoActivityWatch(): void {
+  if (activityTimer) return;
+  try {
+    lastCursorPoint = screen.getCursorScreenPoint();
+  } catch {
+    lastCursorPoint = { x: 0, y: 0 };
+  }
+  activityTimer = setInterval(() => {
+    if (!mainWindow || mainWindow.isDestroyed() || !videoHostWindow || videoHostWindow.isDestroyed()) return;
+    let p: Electron.Point;
+    try {
+      p = screen.getCursorScreenPoint();
+    } catch {
+      return;
+    }
+    if (Math.abs(p.x - lastCursorPoint.x) < 2 && Math.abs(p.y - lastCursorPoint.y) < 2) return;
+    lastCursorPoint = p;
+    const b = mainWindow.getBounds();
+    if (p.x < b.x || p.x > b.x + b.width || p.y < b.y || p.y > b.y + b.height) return;
+    sendToRenderer('player:activity', { x: p.x, y: p.y });
+  }, 120);
+}
+
+function stopVideoActivityWatch(): void {
+  if (activityTimer) {
+    clearInterval(activityTimer);
+    activityTimer = null;
+  }
+}
+
+function disposeVideoHost(): void {
+  stopVideoActivityWatch();
+  if (embedBoundsTimer) {
+    clearTimeout(embedBoundsTimer);
+    embedBoundsTimer = null;
+  }
+  if (videoHostWindow && !videoHostWindow.isDestroyed()) {
+    try {
+      videoHostWindow.destroy();
+    } catch {
+      // ignore
+    }
+  }
+  videoHostWindow = null;
+  embedCssRect = null;
+}
+
+/** 内嵌视频宿主窗口在屏幕上的位置（DIP）：主窗口内容区原点 + 页面内视频区域。 */
+function computeEmbedHostBounds(): { x: number; y: number; width: number; height: number } | null {
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  if (mainWindow.isMinimized()) return null;
+  const rect = embedCssRect ?? initialEmbedRect(mainWindow);
+  const content = mainWindow.getContentBounds();
+  return {
+    x: Math.round(content.x + rect.x),
+    y: Math.round(content.y + rect.y),
+    width: Math.max(160, Math.round(rect.width)),
+    height: Math.max(90, Math.round(rect.height)),
+  };
+}
+
+/** mpv --wid 的 --geometry 使用物理像素，这里把宿主窗口的 DIP 尺寸按显示器缩放换算后同步给 mpv。 */
+function syncPlayerEmbedSize(): void {
+  if (!player || !videoHostWindow || videoHostWindow.isDestroyed()) return;
+  const bounds = videoHostWindow.getBounds();
+  const sf = screen.getDisplayMatching(bounds).scaleFactor || 1;
+  player.setEmbedRect({
+    x: 0,
+    y: 0,
+    width: Math.max(160, Math.round(bounds.width * sf)),
+    height: Math.max(90, Math.round(bounds.height * sf)),
+  });
+}
+
+function layoutVideoHost(): void {
+  if (!videoHostWindow || videoHostWindow.isDestroyed()) return;
+  const bounds = computeEmbedHostBounds();
+  if (!bounds) return;
+  try {
+    videoHostWindow.setBounds(bounds, false);
+    applyHostShape(videoHostWindow, bounds.width, bounds.height);
+  } catch {
+    // 窗口正在缩放/最小化时偶尔失败，下一次事件会纠正
+  }
+  syncPlayerEmbedSize();
+}
+
+function scheduleVideoHostLayout(): void {
+  if (!videoHostWindow || videoHostWindow.isDestroyed()) return;
+  if (embedBoundsTimer) clearTimeout(embedBoundsTimer);
+  embedBoundsTimer = setTimeout(() => {
+    embedBoundsTimer = null;
+    layoutVideoHost();
+  }, 16);
+}
+
+function ensureVideoHost(): BrowserWindow | null {
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  if (videoHostWindow && !videoHostWindow.isDestroyed()) {
+    if (!videoHostWindow.isVisible()) videoHostWindow.showInactive();
+    return videoHostWindow;
+  }
+  const bounds = computeEmbedHostBounds();
+  if (!bounds) return null;
+  // 透明无边框子窗口专门给 mpv 当宿主：内部不加载任何页面，因此 GPU 合成开启时 Chromium 也不会盖住视频；
+  // 主窗口的导航栏与底部播放条位于宿主窗口上下方，始终可见可点。
+  const host = new BrowserWindow({
+    parent: mainWindow,
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    frame: false,
+    show: false,
+    focusable: false,
+    skipTaskbar: true,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    transparent: true,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      sandbox: true,
+      contextIsolation: true,
+      backgroundThrottling: false,
+    },
+  });
+  host.on('closed', () => {
+    if (videoHostWindow === host) videoHostWindow = null;
+    stopVideoActivityWatch();
+  });
+  videoHostWindow = host;
+  applyHostShape(host, bounds.width, bounds.height);
+  host.showInactive();
+  startVideoActivityWatch();
+  return host;
+}
+
+function embedInitForPlay(): { embedHwnd?: number; embedRect?: EmbedRect } {
+  if ((store.getSettings().playerMode ?? 'window') !== 'embed') return {};
+  if (!mainWindow || mainWindow.isDestroyed()) return {};
+  const host = ensureVideoHost();
+  if (!host) return {};
+  const hwnd = nativeWindowHandle(host);
+  if (!hwnd) return {};
+  layoutVideoHost();
+  const bounds = host.getBounds();
+  const sf = screen.getDisplayMatching(bounds).scaleFactor || 1;
+  return {
+    embedHwnd: hwnd,
+    embedRect: {
+      x: 0,
+      y: 0,
+      width: Math.max(160, Math.round(bounds.width * sf)),
+      height: Math.max(90, Math.round(bounds.height * sf)),
+    },
+  };
+}
+
+function resolvePlaybackMode(): PlayerMode {
+  const mode = store.getSettings().playerMode;
+  return mode === 'embed' || mode === 'custom' ? mode : 'window';
+}
+
+/** 启动用户自选的外部播放器（不经过 mpv、不接管播放进度）。 */
+function launchCustomPlayer(url: string, title: string, episode: string): void {
+  const settings = store.getSettings();
+  const exe = String(settings.customPlayerPath || '').trim();
+  if (!exe) {
+    throw new Error('尚未选择自定义外部播放器，请先到「设置与源 → 播放方式与播放器」选择播放器 exe 文件');
+  }
+  if (!existsSync(exe)) {
+    throw new Error(`找不到自定义外部播放器：${exe}，请到设置中重新选择`);
+  }
+  const args = buildCustomPlayerArgs(settings.customPlayerArgs, { url, title, episode });
+  logger.info('player', `启动自定义播放器：${exe} ${args.join(' ')}`);
+  try {
+    const proc = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    proc.on('error', (e) => logger.warn('player', `自定义播放器启动失败：${e.message}`));
+    proc.unref();
+  } catch (e) {
+    throw new Error(`启动自定义播放器失败：${(e as Error).message}`);
+  }
 }
 
 function createWindow(): void {
@@ -129,7 +403,21 @@ function createWindow(): void {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
     return { action: 'deny' };
   });
+  // 外部链接（影视源页面里的 target=_blank 等）一律交给系统浏览器，避免主窗口被导航走。
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const current = mainWindow?.webContents.getURL() ?? '';
+    let sameOrigin = false;
+    try {
+      sameOrigin = Boolean(current) && new URL(url).origin === new URL(current).origin;
+    } catch {
+      sameOrigin = false;
+    }
+    if (sameOrigin) return;
+    event.preventDefault();
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
+  });
   mainWindow.on('closed', () => {
+    disposeVideoHost();
     mainWindow = null;
   });
   const emitWinMaxState = (): void => {
@@ -138,6 +426,27 @@ function createWindow(): void {
   mainWindow.on('maximize', emitWinMaxState);
   mainWindow.on('unmaximize', emitWinMaxState);
   mainWindow.on('restore', emitWinMaxState);
+  lastFullscreenState = false;
+  const trackVideoHost = (): void => {
+    syncFullscreenState();
+    scheduleVideoHostLayout();
+  };
+  mainWindow.on('move', trackVideoHost);
+  mainWindow.on('resize', trackVideoHost);
+  mainWindow.on('maximize', trackVideoHost);
+  mainWindow.on('unmaximize', trackVideoHost);
+  mainWindow.on('restore', trackVideoHost);
+  mainWindow.on('enter-full-screen', trackVideoHost);
+  mainWindow.on('leave-full-screen', trackVideoHost);
+  mainWindow.on('minimize', () => {
+    if (videoHostWindow && !videoHostWindow.isDestroyed()) videoHostWindow.hide();
+  });
+  mainWindow.on('restore', () => {
+    if (videoHostWindow && !videoHostWindow.isDestroyed() && mainWindow && !mainWindow.isMinimized()) {
+      scheduleVideoHostLayout();
+      videoHostWindow.showInactive();
+    }
+  });
 
   const devUrl = process.env['ELECTRON_RENDERER_URL'];
   if (devUrl) void mainWindow.loadURL(devUrl);
@@ -220,7 +529,10 @@ function ensureSourceCacheLoaded(subId: string): SourceRuntimeEntry | undefined 
   return entry;
 }
 
-/** 同步用当前磁盘/内存状态重算合并配置，绝不触发网络请求。 */
+/**
+ * 同步用当前磁盘/内存状态重算合并配置，绝不触发网络请求。
+ * 订阅源层面同一时间只启用一个源（由 store 保证）；源内站点默认全部开启，可按站点开关单独停用。
+ */
 function rebuildConfig(): ConfigSummary {
   const subs = store.listSubscriptions();
   for (const sub of subs) ensureSourceCacheLoaded(sub.id);
@@ -229,10 +541,38 @@ function rebuildConfig(): ConfigSummary {
   return summary;
 }
 
+const SOURCE_FETCH_TIMEOUT_MS = 45000;
+
+function isTransientFetchError(e: unknown): boolean {
+  const err = e as Error & { cause?: { code?: string } };
+  const text = `${err?.name ?? ''} ${err?.message ?? ''} ${err?.cause?.code ?? ''}`;
+  return /abort|timeout|timed out|fetch failed|ECONN|ETIMEDOUT|EAI_AGAIN|socket|UND_ERR/i.test(text);
+}
+
 async function fetchOneSource(sub: { id: string; url: string; name: string }): Promise<void> {
   try {
-    const res = await fetchText(sub.url, { timeoutMs: 25000 });
-    const raw = parseTvboxJson(res.text);
+    // 部分影视源服务器响应很慢或偶发抖动（实测 10s~90s 才返回），超时放宽并重试一次网络类失败。
+    let res: Awaited<ReturnType<typeof fetchText>> | null = null;
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        res = await fetchText(sub.url, { timeoutMs: SOURCE_FETCH_TIMEOUT_MS });
+        break;
+      } catch (e) {
+        lastErr = e;
+        if (attempt === 0 && isTransientFetchError(e)) {
+          logger.warn('sources', `订阅「${sub.name}」请求失败，稍后重试：${(e as Error).message}`);
+          await new Promise((r) => setTimeout(r, 1000));
+          continue;
+        }
+        throw e;
+      }
+    }
+    if (!res) throw lastErr ?? new Error('订阅请求失败');
+    // 兼容 TVBox「图片伪装配置」：JPEG/PNG/BMP 图片字节 + 8 位标记 + ** + Base64(JSON)
+    const masked = decodeImageMaskedConfig(res.raw);
+    if (masked) logger.info('sources', `订阅「${sub.name}」为图片伪装配置，已自动解码`);
+    const raw = parseTvboxJson(masked ?? res.text);
     const fetchedAt = Date.now();
     const summary = normalizeConfig(raw, sub.url, fetchedAt, res.finalUrl || sub.url);
     store.setSourceCache(sub.id, sub.url, raw, fetchedAt);
@@ -264,6 +604,9 @@ async function runMapPool<T>(items: T[], concurrency: number, fn: (item: T) => P
   await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
 }
 
+/** 启动后的后台静默刷新任务（不阻塞界面展示本地缓存，完成后通过 config:updated 通知界面）。 */
+let backgroundSourceRefresh: Promise<ConfigSummary> | null = null;
+
 async function loadConfig(force: boolean): Promise<ConfigSummary> {
   const subs = store.listSubscriptions();
   // 先把所有本地缓存铺进内存（包括未开启的源，方便在列表里展示站点数/可用数）。
@@ -275,8 +618,35 @@ async function loadConfig(force: boolean): Promise<ConfigSummary> {
     if (!force && entry?.summary && Date.now() - entry.summary.fetchedAt < CONFIG_FRESH_MS) return false;
     return true;
   });
+
+  if (!force) {
+    // 非强制读取：立即用本地缓存返回，过期源的在线刷新放到后台，界面不再干等网络。
+    const cachedSummary = rebuildConfig();
+    if (toFetch.length && !backgroundSourceRefresh) {
+      const job = runMapPool(toFetch, 4, (sub) => fetchOneSource(sub))
+        .then(() => {
+          const updated = rebuildConfig();
+          sendToRenderer('config:updated', updated);
+          return updated;
+        })
+        .catch((e) => {
+          logger.warn('sources', `后台刷新订阅源失败：${(e as Error).message}`);
+          return rebuildConfig();
+        })
+        .finally(() => {
+          if (backgroundSourceRefresh === job) backgroundSourceRefresh = null;
+        });
+      backgroundSourceRefresh = job;
+    }
+    return cachedSummary;
+  }
+
+  // 用户主动点击「刷新」：等待在线拉取并返回最新配置
+  if (backgroundSourceRefresh) await backgroundSourceRefresh.catch(() => undefined);
   await runMapPool(toFetch, 4, (sub) => fetchOneSource(sub));
-  return rebuildConfig();
+  const summary = rebuildConfig();
+  sendToRenderer('config:updated', summary);
+  return summary;
 }
 
 function ensureConfig(force = false): Promise<ConfigSummary> {
@@ -318,6 +688,18 @@ function registerIpc(): void {
     mainWindow?.close();
   });
   ipcMain.handle('win:isMaximized', () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized()));
+  // 内嵌播放的全屏：主窗口进入真全屏（覆盖任务栏），与只占工作区的最大化区分开
+  ipcMain.handle('win:toggleFullscreen', (_e, force?: boolean) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    const next = typeof force === 'boolean' ? force : !mainWindow.isFullScreen();
+    if (next !== mainWindow.isFullScreen()) {
+      mainWindow.setFullScreen(next);
+      // 全屏切换在 Windows 上是异步完成的，切换后多次主动回读状态回传渲染层
+      for (const delay of [0, 180, 450, 900]) setTimeout(syncFullscreenState, delay);
+    }
+    return next;
+  });
+  ipcMain.handle('win:isFullscreen', () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen()));
 
   ipcMain.handle('app:info', () => appInfo());
 
@@ -372,25 +754,48 @@ function registerIpc(): void {
     return ensureConfig(true);
   });
 
-  ipcMain.handle('sites:setEnabled', (_e, args: { siteUid: string; enabled: boolean }) => {
-    store.setSiteEnabled(String(args?.siteUid || ''), Boolean(args?.enabled));
+  ipcMain.handle('sites:setEnabled', async (_e, args: { siteUid: string; enabled: boolean }) => {
+    const uid = String(args?.siteUid || '').trim();
+    const wanted = Boolean(args?.enabled);
+    if (uid) {
+      // 站点所属订阅源未开启时，光改站点开关不会生效。开启站点的同时自动切换到其所属源（同一时间只启用一个源）。
+      if (wanted) {
+        const sep = uid.indexOf('::');
+        const ownerId = sep > 0 ? uid.slice(0, sep) : '';
+        const owner = store.listSubscriptions().find((s) => s.id === ownerId);
+        if (owner && !owner.enabled) {
+          store.updateSubscription(owner.id, { enabled: true });
+          const entry = ensureSourceCacheLoaded(owner.id);
+          if (!entry?.summary || Date.now() - entry.summary.fetchedAt >= CONFIG_FRESH_MS) {
+            const fresh = store.listSubscriptions().find((s) => s.id === owner.id);
+            if (fresh) await fetchOneSource(fresh);
+          }
+          logger.info('sources', `开启站点时自动切换订阅源为「${owner.name}」`);
+        }
+      }
+      store.setSiteEnabled(uid, wanted);
+    }
     return rebuildConfig();
   });
 
-  ipcMain.handle(
-    'sites:setAllEnabled',
-    (_e, args?: { sourceId?: string; siteUids?: string[]; enabled?: boolean }) => {
-      const enabled = Boolean(args?.enabled);
-      const uids =
-        Array.isArray(args?.siteUids) && args.siteUids.length
-          ? args.siteUids.map(String).filter(Boolean)
-          : rebuildConfig()
-              .sites.filter((s) => (!args?.sourceId || s.sourceId === args.sourceId) && s.uid)
-              .map((s) => s.uid as string);
-      store.setSitesEnabled(uids, enabled);
-      return rebuildConfig();
-    },
-  );
+  // 站点批量开启 / 关闭：默认作用于当前启用订阅源下的全部可用站点（也可显式传 siteUids）
+  ipcMain.handle('sites:setAllEnabled', (_e, args?: { enabled?: boolean; sourceId?: string; siteUids?: string[] }) => {
+    const wanted = Boolean(args?.enabled);
+    const cfg = rebuildConfig();
+    const enabledSourceIds = new Set((cfg.sources ?? []).filter((x) => x.enabled).map((x) => x.id));
+    const uids =
+      Array.isArray(args?.siteUids) && args.siteUids.length
+        ? args.siteUids.map(String).filter(Boolean)
+        : cfg.sites
+            .filter(
+              (s) =>
+                Boolean(s.uid && s.support.supported) &&
+                (args?.sourceId ? s.sourceId === args.sourceId : Boolean(s.sourceId && enabledSourceIds.has(s.sourceId))),
+            )
+            .map((s) => s.uid as string);
+    store.setSitesEnabled(uids, wanted);
+    return rebuildConfig();
+  });
 
   ipcMain.handle('settings:get', () => store.getSettings());
   ipcMain.handle('settings:update', (_e, patch: Partial<Settings>) => {
@@ -404,9 +809,8 @@ function registerIpc(): void {
       if (typeof patch.adSkipEnabled === 'boolean') clean.adSkipEnabled = patch.adSkipEnabled;
       if (typeof patch.subAdFilter === 'boolean') clean.subAdFilter = patch.subAdFilter;
       if (typeof patch.cdnAccelEnabled === 'boolean') clean.cdnAccelEnabled = patch.cdnAccelEnabled;
-      if (typeof patch.adManualSkipSecs === 'number' && Number.isFinite(patch.adManualSkipSecs)) {
-        clean.adManualSkipSecs = Math.max(0, Math.min(180, patch.adManualSkipSecs));
-      }
+      if (typeof patch.checkUpdateOnStart === 'boolean') clean.checkUpdateOnStart = patch.checkUpdateOnStart;
+      if (typeof patch.skippedUpdateVersion === 'string') clean.skippedUpdateVersion = patch.skippedUpdateVersion.trim().slice(0, 40);
       if (typeof patch.bufferWaitSecs === 'number' && Number.isFinite(patch.bufferWaitSecs)) {
         clean.bufferWaitSecs = Math.max(0.5, Math.min(20, patch.bufferWaitSecs));
       }
@@ -416,10 +820,23 @@ function registerIpc(): void {
       if (typeof patch.dnsMode === 'string' && ['best', 'aliyun', 'tencent', 'system'].includes(patch.dnsMode)) {
         clean.dnsMode = patch.dnsMode;
       }
+      if (typeof patch.playerMode === 'string' && ['embed', 'window', 'custom'].includes(patch.playerMode)) {
+        clean.playerMode = patch.playerMode as PlayerMode;
+      }
+      if (typeof patch.customPlayerPath === 'string') {
+        clean.customPlayerPath = patch.customPlayerPath.trim().slice(0, 600);
+      }
+      if (typeof patch.customPlayerArgs === 'string') {
+        clean.customPlayerArgs = patch.customPlayerArgs.slice(0, 600);
+      }
     }
     const next = store.updateSettings(clean);
     const cookiesChanged =
-      before.quarkCookie !== next.quarkCookie || before.ucCookie !== next.ucCookie || before.baiduCookie !== next.baiduCookie;
+      before.quarkCookie !== next.quarkCookie ||
+      before.ucCookie !== next.ucCookie ||
+      before.baiduCookie !== next.baiduCookie ||
+      before.pan115Cookie !== next.pan115Cookie ||
+      before.mcloudToken !== next.mcloudToken;
     syncPanCookiesToHost(next);
     if (cookiesChanged) runtime.invalidateCaches();
     // 播放器热生效（无需重启 mpv）
@@ -436,6 +853,15 @@ function registerIpc(): void {
     if (patch.adSkipEnabled === false) {
       adSkipper.cancelCurrentScan();
       player?.setAdScanning(false);
+    }
+    if (typeof patch.pan115Cookie === 'string') {
+      const val = patch.pan115Cookie.trim();
+      if (val) {
+        writeTvBoxFiles({ '115.txt': val, '115_cookie.txt': val });
+        savePanRecord({ provider: '115', label: '115网盘', savedAt: Date.now(), files: { '115.txt': val, '115_cookie.txt': val } });
+      } else {
+        removePanRecord('115');
+      }
     }
     return next;
   });
@@ -554,6 +980,7 @@ function registerIpc(): void {
   ipcMain.handle('play:start', async (_e, req: PlayRequest) => {
     const resolved = await runtime.resolvePlay(req);
     const settings = store.getSettings();
+    const mode = resolvePlaybackMode();
     const thisSession = ++playSessionSeq;
     adSkipper.cancelCurrentScan();
 
@@ -571,17 +998,15 @@ function registerIpc(): void {
       const remain = prev.duration > 0 ? prev.duration - prev.position : Infinity;
       if (remain > 20) startAt = prev.position;
     }
-    // 片头广告跳过：手动标记/记忆偏移与全局片头偏移优先，不覆盖用户主动拖动的进度
-    let preSkipped = false;
-    if (!(req.startAt && req.startAt > 0)) {
-      const remembered = adSkipper.getRememberedSkip(req.siteKey, req.meta.vodName);
-      const manualSec = Number(settings.adManualSkipSecs) || 0;
-      const skipTo = remembered?.seconds ?? manualSec;
-      if (skipTo > 0 && startAt < skipTo) {
-        logger.info('ad-skip', `使用${remembered ? '已记忆' : '全局设置'}片头跳过 ${skipTo}s（${req.meta.vodName} · ${req.meta.episodeName}）`);
-        startAt = skipTo;
-        preSkipped = true;
-      }
+    // 片头跳过：与去广告拆开，按 mpv 播放器里点击「片头」记录的时间（按剧名跨集共享）
+    const introOutroItem = store.getIntroOutro(req.meta.vodName);
+    const introEnd = Math.max(0, Number(introOutroItem?.introEnd) || 0);
+    const outroStart = Math.max(0, Number(introOutroItem?.outroStart) || 0);
+    let introSkipped = false;
+    if (introEnd > 0 && startAt < introEnd) {
+      logger.info('intro-outro', `按已设置的片头跳过 ${introEnd}s（${req.meta.vodName} · ${req.meta.episodeName}）`);
+      startAt = introEnd;
+      introSkipped = true;
     }
     let siteName = req.meta.routeName ?? '';
     try {
@@ -605,8 +1030,22 @@ function registerIpc(): void {
       duration: 0,
       updatedAt: Date.now(),
     });
+    if (mode === 'custom') {
+      // 自选外部播放器：主程序只负责解析出可播放地址并交给外部程序，不接管播放进度
+      if (player.getState().active) player.stop();
+      disposeVideoHost();
+      currentHistoryId = '';
+      lastProgressWrite = 0;
+      launchCustomPlayer(playUrl, req.meta.vodName || '', req.meta.episodeName || '');
+      logger.info('player', `已交给自定义播放器：${req.meta.vodName} · ${req.meta.episodeName}`);
+      return { ...resolved, startAt, external: true };
+    }
+
     currentHistoryId = id;
     lastProgressWrite = 0;
+    if (mode !== 'embed') disposeVideoHost();
+    const embedOpts = mode === 'embed' ? embedInitForPlay() : {};
+    if (mode === 'embed' && !embedOpts.embedHwnd) logger.warn('player', '内嵌播放宿主窗口句柄不可用，回退为独立窗口播放');
     await player.play({
       url: playUrl,
       headers: resolved.headers,
@@ -617,17 +1056,22 @@ function registerIpc(): void {
       bufferConfig: resolveBufferConfig(settings.bufferPreset, settings.bufferWaitSecs),
       subAdFilter: settings.subAdFilter !== false,
       cdnProxied: playUrl !== resolved.url,
+      introOutro: {
+        introEnd: introEnd > 0 ? introEnd : undefined,
+        outroStart: outroStart > 0 ? outroStart : undefined,
+      },
+      ...embedOpts,
     });
     if (resolved.subtitle) player.addSubtitle(resolved.subtitle);
 
-    // 后台离线 OCR 片头广告识别（不阻塞开播、不弹窗；用户正片开始后自动跳过并记忆到该源/本剧）
+    // 后台离线 OCR 识别剧集画面里的博彩/卖货广告并自动跳过（仅去广告，不处理片头片尾）
     const isSelftest = Boolean(process.env.YANZU_SELFTEST) || process.argv.includes('--selftest');
     if (
       settings.adSkipEnabled !== false &&
       !isSelftest &&
       !process.env.YANZU_DISABLE_AD_SCAN &&
       !resolved.url.includes('/chunk') &&
-      !preSkipped
+      !introSkipped
     ) {
       player.setAdScanning(true);
       void (async () => {
@@ -643,22 +1087,16 @@ function registerIpc(): void {
         if (thisSession !== playSessionSeq) return;
         player.setAdScanning(false);
         if (found) {
-          const kindText = found.kind === 'gambling' ? '博彩' : found.kind === 'selling' ? '卖货' : '片头推广';
-          logger.info('ad-skip', `OCR 识别片头广告 0~${found.seconds}s（命中：${found.keywords.join('、')}）`);
-          adSkipper.rememberSkip(req.siteKey, req.meta.vodName, {
-            seconds: found.seconds,
-            reason: `智能识别${kindText}片头广告（${found.keywords.slice(0, 3).join('/')}）`,
-            hits: found.keywords,
-            source: 'ocr',
-          });
+          const kindText = found.kind === 'gambling' ? '博彩' : found.kind === 'selling' ? '卖货' : '推广';
+          logger.info('ad-skip', `OCR 识别剧集广告 0~${found.seconds}s（命中：${found.keywords.join('、')}）`);
           const st = player.getState();
           // 当前仍停在广告区间内才自动跳；若用户已手动快进越过广告段则不打扰
           if (st.active && st.position < found.seconds) {
-            player.applyAdSkip(found.seconds, `已智能跳过${kindText}片头 ${Math.round(found.seconds)}s`);
+            player.applyAdSkip(found.seconds, `已智能跳过${kindText}广告 ${Math.round(found.seconds)}s`);
           }
         }
       })().catch((e) => {
-        logger.warn('ad-skip', `片头扫描异常：${(e as Error).message}`);
+        logger.warn('ad-skip', `剧集广告扫描异常：${(e as Error).message}`);
         if (thisSession === playSessionSeq) player.setAdScanning(false);
       });
     }
@@ -668,29 +1106,61 @@ function registerIpc(): void {
 
   ipcMain.handle('player:state', () => player.getState());
 
+  ipcMain.handle('player:setEmbedRect', (_e, rect: EmbedRect) => {
+    if (!rect || typeof rect !== 'object') return;
+    const x = Number(rect.x),
+      y = Number(rect.y),
+      width = Number(rect.width),
+      height = Number(rect.height);
+    if (![x, y, width, height].every(Number.isFinite)) return;
+    embedCssRect = { x, y, width, height };
+    layoutVideoHost();
+  });
+
+  ipcMain.handle('dialog:pickPlayer', async () => {
+    if (!mainWindow) return '';
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择外部播放器程序',
+      properties: ['openFile'],
+      filters: [
+        { name: '可执行文件 (*.exe)', extensions: ['exe'] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    });
+    return res.canceled ? '' : res.filePaths[0] || '';
+  });
+
   ipcMain.handle('player:screenshot', async () => player.screenshot());
 
-  ipcMain.handle('adskip:memory', () => adSkipper.listMemory());
-  ipcMain.handle('adskip:clearMemory', (_e, args?: { key?: string }) => {
-    adSkipper.clearMemory(args?.key);
-    return adSkipper.listMemory();
-  });
-  ipcMain.handle('adskip:rememberCurrent', () => {
-    const st = player.getState();
-    if (!st.active || !st.siteKey) throw new Error('当前没有正在播放的影片');
-    const pos = Math.max(0, st.position);
-    if (pos < 2) throw new Error('请先快进到正片开始的位置，再点击标记');
-    adSkipper.rememberSkip(st.siteKey, st.vodName, {
-      seconds: Math.round(pos),
-      reason: '手动标记正片起点（片头广告结束）',
-      source: 'manual',
-    });
-    logger.info('ad-skip', `手动记忆片头偏移 ${Math.round(pos)}s：${st.siteKey} · ${st.vodName}`);
-    return { seconds: Math.round(pos), memory: adSkipper.listMemory() };
-  });
   ipcMain.handle('adskip:undo', () => {
     player.undoAdSkip();
     return player.getState();
+  });
+  ipcMain.handle('introoutro:list', () => store.listIntroOutro());
+  ipcMain.handle('introoutro:clear', (_e, args?: { key?: string }) => store.clearIntroOutro(args?.key));
+  ipcMain.handle('update:status', () => updater.getStatus());
+  ipcMain.handle('update:check', async (_e, args?: { manual?: boolean }) => {
+    const s = store.getSettings();
+    return updater.check({ manual: Boolean(args?.manual), skippedVersion: s.skippedUpdateVersion || '' });
+  });
+  ipcMain.handle('update:install', () => updater.startInstall());
+  ipcMain.handle('update:dismiss', (_e, args?: { version?: string }) => {
+    const version = String(args?.version || '').trim();
+    return store.updateSettings({ skippedUpdateVersion: version });
+  });
+  ipcMain.handle('update:openRelease', (_e, url: string) => updater.openReleasePage(url));
+  ipcMain.handle('introoutro:set', (_e, args: { vodName?: string; introEnd?: number | null; outroStart?: number | null }) => {
+    const st = player.getState();
+    const vodName = args?.vodName || st.vodName || '';
+    if (!vodName) throw new Error('当前没有正在播放的影片');
+    const updated = store.setIntroOutro(vodName, {
+      introEnd: args.introEnd,
+      outroStart: args.outroStart,
+    });
+    if (st.active) {
+      player.setIntroOutro({ introEnd: updated.introEnd, outroStart: updated.outroStart });
+    }
+    return updated;
   });
   ipcMain.handle('accel:stats', async () => accelerator.getStats());
 
@@ -748,13 +1218,9 @@ function registerIpc(): void {
       case 'undoAdSkip':
         player.undoAdSkip();
         break;
-      case 'skipIntroRelative': {
-        const delta = Number(cmd.value) || 0;
-        if (delta > 0) player.seek(player.getState().position + delta, false);
-        break;
-      }
       case 'stop':
         player.stop();
+        disposeVideoHost();
         currentHistoryId = '';
         break;
       default:
@@ -782,6 +1248,19 @@ function registerIpc(): void {
     const s2 = store.getSettings();
     accelerator.configure({ enabled: s2.cdnAccelEnabled !== false, dnsMode: s2.dnsMode ?? 'best' });
     const liveUrl = s2.cdnAccelEnabled !== false ? await accelerator.wrapUrl(url, ua ? { 'User-Agent': ua } : undefined, true) : url;
+    const liveTitle = `${channel.group} · ${channel.name}`;
+    const liveEpisode = `线路 ${urlIndex + 1}/${channel.urls.length}`;
+    const mode = resolvePlaybackMode();
+    if (mode === 'custom') {
+      if (player.getState().active) player.stop();
+      disposeVideoHost();
+      currentHistoryId = '';
+      launchCustomPlayer(liveUrl, liveTitle, liveEpisode);
+      logger.info('live', `直播 ${channel.name} 已交给自定义播放器（线路 ${urlIndex + 1}/${channel.urls.length}）`);
+      return;
+    }
+    if (mode !== 'embed') disposeVideoHost();
+    const embedOpts = mode === 'embed' ? embedInitForPlay() : {};
     await player.play({
       url: liveUrl,
       cdnProxied: liveUrl !== url,
@@ -789,11 +1268,12 @@ function registerIpc(): void {
       siteKey: `live:${sourceIndex}`,
       meta: {
         vodId: `live:${sourceIndex}:${channel.name}`,
-        vodName: `${channel.group} · ${channel.name}`,
-        episodeName: `线路 ${urlIndex + 1}/${channel.urls.length}`,
+        vodName: liveTitle,
+        episodeName: liveEpisode,
         episodeIndex: urlIndex,
       },
       volume: settings.volume,
+      ...embedOpts,
     });
     logger.info('live', `播放直播 ${channel.name}（线路 ${urlIndex + 1}/${channel.urls.length}）`);
   });
@@ -839,7 +1319,31 @@ if (!gotLock) {
     runtime.setProxyBridge(proxyBridge);
     void proxyBridge.start().catch((e) => logger.error('proxy', `本地代理桥启动失败：${(e as Error).message}`));
 
-    player.onAction((action) => {
+    player.onAction((action, payload) => {
+      // mpv 播放器里点击「片头」「片尾」：按当前播放时间记录到该剧（跨集共享）
+      if (action === 'set-intro' || action === 'set-outro' || action === 'clear-intro-outro') {
+        try {
+          const st = player.getState();
+          if (!st.vodName) return;
+          if (action === 'clear-intro-outro') {
+            store.setIntroOutro(st.vodName, { introEnd: null, outroStart: null });
+            player.setIntroOutro({});
+            logger.info('intro-outro', `已清除片头片尾设置：${st.vodName}`);
+            return;
+          }
+          const sec = Math.max(0, Math.round(Number(payload?.seconds) || 0));
+          if (sec < 1) return;
+          const updated = store.setIntroOutro(st.vodName, action === 'set-intro' ? { introEnd: sec } : { outroStart: sec });
+          player.setIntroOutro({ introEnd: updated.introEnd, outroStart: updated.outroStart });
+          logger.info(
+            'intro-outro',
+            action === 'set-intro' ? `设置片头结束点 ${sec}s：${st.vodName}` : `设置片尾开始点 ${sec}s：${st.vodName}`,
+          );
+        } catch (e) {
+          logger.warn('intro-outro', `保存片头片尾设置失败：${(e as Error).message}`);
+        }
+        return;
+      }
       sendToRenderer('player:action', { action, at: Date.now() });
     });
     player.onState((state: PlayerState) => {
@@ -858,6 +1362,8 @@ if (!gotLock) {
     });
 
     registerIpc();
+
+    updater.setEmitter((status) => sendToRenderer('update:status', status));
 
     // 自检模式：不创建窗口，用真实配置 / 爬虫宿主 /（可选）mpv 跑一遍核心链路后退出。
     const selftest = process.argv.includes('--selftest') || process.env.YANZU_SELFTEST === '1';
@@ -884,6 +1390,24 @@ if (!gotLock) {
     createWindow();
     // 启动后立即预热配置（不阻塞窗口显示）；失败时 UI 会显示可重试的错误。
     void ensureConfig(false).catch((e) => logger.error('config', (e as Error).message));
+    // 启动后台自动检查 GitHub 更新（默认开启；用户可在设置中关闭，或选「暂不更新」跳过该版本）
+    const updateSettings0 = store.getSettings();
+    if (
+      updateSettings0.checkUpdateOnStart !== false &&
+      !process.env.YANZU_DISABLE_UPDATE_CHECK &&
+      !process.env.YANZU_UPDATE_API_URL
+    ) {
+      setTimeout(() => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        void updater.check({ manual: false, skippedVersion: updateSettings0.skippedUpdateVersion || '' });
+      }, 2500);
+    } else if (process.env.YANZU_UPDATE_API_URL && updateSettings0.checkUpdateOnStart !== false) {
+      // 测试环境（自定义更新接口地址）也允许触发自动检查，方便验证启动自动弹窗
+      setTimeout(() => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        void updater.check({ manual: false, skippedVersion: updateSettings0.skippedUpdateVersion || '' });
+      }, 1500);
+    }
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();

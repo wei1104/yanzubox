@@ -138,11 +138,15 @@ export class AdSkipper {
     if (this.ocrFailed) return false;
     if (this.ocrStarting) return this.ocrStarting;
     this.ocrStarting = new Promise<boolean>((resolve) => {
+      const settle = (value: boolean): void => {
+        this.ocrStarting = null;
+        resolve(value);
+      };
       const script = ocrWorkerScript();
       if (!existsSync(script)) {
         logger.warn('ad-skip', `未找到 OCR 脚本：${script}`);
         this.ocrFailed = true;
-        resolve(false);
+        settle(false);
         return;
       }
       try {
@@ -158,7 +162,7 @@ export class AdSkipper {
           logger.warn('ad-skip', 'OCR 引擎启动超时，降级为仅手动/字幕去广告');
           this.ocrFailed = true;
           try { proc.kill(); } catch { /* ignore */ }
-          resolve(false);
+          settle(false);
         }, 10000);
 
         proc.stdout?.setEncoding('utf8');
@@ -177,7 +181,7 @@ export class AdSkipper {
                   clearTimeout(startupTimer);
                   settled = true;
                   logger.info('ad-skip', `离线 OCR 引擎就绪（${info.lang || 'profile'}）`);
-                  resolve(true);
+                  settle(true);
                 } else {
                   throw new Error(String(info.error || 'ocr init failed'));
                 }
@@ -187,7 +191,7 @@ export class AdSkipper {
                 this.ocrFailed = true;
                 logger.warn('ad-skip', `OCR 初始化失败：${(e as Error).message}`);
                 try { proc.kill(); } catch { /* ignore */ }
-                resolve(false);
+                settle(false);
               }
               continue;
             }
@@ -209,7 +213,7 @@ export class AdSkipper {
             settled = true;
             clearTimeout(startupTimer);
             this.ocrFailed = true;
-            resolve(false);
+            settle(false);
           }
           this.failOcrProc(proc);
         });
@@ -219,13 +223,13 @@ export class AdSkipper {
             settled = true;
             clearTimeout(startupTimer);
             this.ocrFailed = true;
-            resolve(false);
+            settle(false);
           }
         });
       } catch (e) {
         logger.warn('ad-skip', `启动 OCR 异常：${(e as Error).message}`);
         this.ocrFailed = true;
-        resolve(false);
+        settle(false);
       }
     });
     return this.ocrStarting;

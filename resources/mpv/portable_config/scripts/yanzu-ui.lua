@@ -25,6 +25,47 @@ local function set_ud(path, value)
 	mp.set_property_native(path, value)
 end
 
+local intro_end_sec = 0
+local outro_start_sec = 0
+
+local function fmt_clock(sec)
+	sec = math.max(0, math.floor(tonumber(sec) or 0))
+	local h = math.floor(sec / 3600)
+	local m = math.floor((sec % 3600) / 60)
+	local s = sec % 60
+	if h > 0 then return string.format('%d:%02d:%02d', h, m, s) end
+	return string.format('%02d:%02d', m, s)
+end
+
+local function push_yanzu_request(payload)
+	mp.set_property('user-data/yanzu/request', utils.format_json(payload))
+end
+
+local function mark_intro_point()
+	local pos = tonumber(mp.get_property('time-pos'))
+	if not pos or pos < 1 then
+		mp.osd_message('尚未开始播放，暂时无法记录片头时间', 2)
+		return
+	end
+	push_yanzu_request({ action = 'set-intro', seconds = pos, ts = os.clock() })
+	mp.osd_message(string.format('已把片头结束点记为 %s\n后续每一集将自动从该时间开始播放', fmt_clock(pos)), 3)
+end
+
+local function mark_outro_point()
+	local pos = tonumber(mp.get_property('time-pos'))
+	if not pos or pos < 1 then
+		mp.osd_message('尚未开始播放，暂时无法记录片尾时间', 2)
+		return
+	end
+	push_yanzu_request({ action = 'set-outro', seconds = pos, ts = os.clock() })
+	mp.osd_message(string.format('已把片尾开始点记为 %s\n播到该时间将自动播放下一集', fmt_clock(pos)), 3)
+end
+
+local function clear_intro_outro_points()
+	push_yanzu_request({ action = 'clear-intro-outro', ts = os.clock() })
+	mp.osd_message('已清除本剧的片头/片尾跳过设置', 2.5)
+end
+
 -- RGB (#rrggbb 或 rrggbb) -> ASS BGR 十六进制（不带 &H）
 local function bgr(hex)
 	hex = tostring(hex or ''):gsub('#', ''):lower()
@@ -486,6 +527,7 @@ local function open_yanzu_menu()
 	end
 
 	local speed_text = string.format('%.2f', speed):gsub('%.0+$', '.0'):gsub('(%.%d)0$', '%1') .. 'x'
+	local now_pos = tonumber(mp.get_property('time-pos')) or 0
 	local menu = {
 		type = 'yanzu-menu',
 		title = mp.get_property('media-title') or 'yanzubox 影院',
@@ -494,6 +536,19 @@ local function open_yanzu_menu()
 			{ title = paused and '继续播放' or '暂停', value = 'cycle pause', icon = paused and 'play_arrow' or 'pause', hint = '空格' },
 			{ title = '上一集', value = 'script-message yanzu-request prev-episode', hint = 'PgUp' },
 			{ title = '下一集', value = 'script-message yanzu-request next-episode', hint = 'PgDn' },
+			{
+				title = string.format('片头（当前 %s）· 设为片头结束点', fmt_clock(now_pos)),
+				value = 'script-message yanzu-mark-intro',
+				icon = 'first_page',
+				hint = intro_end_sec > 0 and ('已设 ' .. fmt_clock(intro_end_sec)) or '未设置',
+			},
+			{
+				title = string.format('片尾（当前 %s）· 设为片尾开始点', fmt_clock(now_pos)),
+				value = 'script-message yanzu-mark-outro',
+				icon = 'last_page',
+				hint = outro_start_sec > 0 and ('已设 ' .. fmt_clock(outro_start_sec)) or '未设置',
+			},
+			{ title = '清除本剧片头片尾设置', value = 'script-message yanzu-clear-intro-outro', icon = 'restart_alt' },
 			{
 				title = '画面与比例', icon = 'theaters',
 				items = {
@@ -602,10 +657,19 @@ mp.register_script_message('yanzu-info-toggle', function()
 	mp.osd_message(next_val and '画质与网络信息栏：已开启' or '画质与网络信息栏：已关闭', 2)
 end)
 mp.register_script_message('yanzu-screenshot', save_screenshot)
+mp.register_script_message('yanzu-mark-intro', mark_intro_point)
+mp.register_script_message('yanzu-mark-outro', mark_outro_point)
+mp.register_script_message('yanzu-clear-intro-outro', clear_intro_outro_points)
 mp.register_script_message('yanzu-request', function(action)
 	if action == 'prev-episode' or action == 'next-episode' then
-		mp.set_property('user-data/yanzu/request', utils.format_json({ action = action, ts = os.clock() }))
+		push_yanzu_request({ action = action, ts = os.clock() })
 	end
+end)
+mp.observe_property('user-data/yanzu/intro-end', 'number', function(_, v)
+	intro_end_sec = math.max(0, math.floor(tonumber(v) or 0))
+end)
+mp.observe_property('user-data/yanzu/outro-start', 'number', function(_, v)
+	outro_start_sec = math.max(0, math.floor(tonumber(v) or 0))
 end)
 
 local badge_retry_timer = nil

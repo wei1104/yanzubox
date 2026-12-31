@@ -13,6 +13,8 @@ export interface FetchTextResult {
   finalUrl: string;
   headers: Record<string, string>;
   bytes: number;
+  /** 原始响应字节（用于识别图片伪装 TVBox 配置等二进制格式）。 */
+  raw: Buffer;
 }
 
 export const DEFAULT_UA = 'okhttp/3.15';
@@ -74,7 +76,7 @@ export async function fetchText(url: string, opts: FetchTextOptions = {}): Promi
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} ${res.statusText} (${url})`);
   }
-  return { text, status: res.status, finalUrl: res.url, headers: outHeaders, bytes: buf.length };
+  return { text, status: res.status, finalUrl: res.url, headers: outHeaders, bytes: buf.length, raw: buf };
 }
 
 export async function fetchJson<T = unknown>(url: string, opts: FetchTextOptions = {}): Promise<T> {

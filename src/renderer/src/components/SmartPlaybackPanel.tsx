@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Gauge, Globe, Loader2, RefreshCw, ShieldCheck, Trash2, Zap } from 'lucide-react';
-import type { AcceleratorStats, AdSkipMemoryItem, Settings } from '@shared/types';
+import { FolderOpen, Gauge, Globe, Loader2, MonitorPlay, RefreshCw, ShieldCheck, Trash2, Zap } from 'lucide-react';
+import type { AcceleratorStats, IntroOutroItem, PlayerMode, Settings } from '@shared/types';
 import { BUFFER_PRESETS, resolveBufferConfig, type BufferPresetKey } from '@shared/player-format';
-import { api, cleanError, formatDate } from '../api';
+import { api, cleanError, formatDate, formatTime } from '../api';
 
 const PRESET_KEYS = Object.keys(BUFFER_PRESETS) as BufferPresetKey[];
+const PLAYER_MODES: Array<{ key: PlayerMode; name: string; desc: string }> = [
+  { key: 'embed', name: '软件内嵌播放', desc: '视频画面嵌在主窗口中间，不弹独立窗口' },
+  { key: 'window', name: '独立窗口播放', desc: '使用内置 mpv 独立窗口（默认）' },
+  { key: 'custom', name: '自选外部播放器', desc: '调用 PotPlayer / VLC / 其他 exe' },
+];
 
 export default function SmartPlaybackPanel({
   showToast,
@@ -12,10 +17,11 @@ export default function SmartPlaybackPanel({
   showToast: (text: string, kind?: 'info' | 'error') => void;
 }): React.JSX.Element {
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [memory, setMemory] = useState<AdSkipMemoryItem[]>([]);
+  const [introOutro, setIntroOutro] = useState<IntroOutroItem[]>([]);
   const [accel, setAccel] = useState<AcceleratorStats | null>(null);
   const [accelLoading, setAccelLoading] = useState(false);
   const [sliderVal, setSliderVal] = useState(2);
+  const [customArgs, setCustomArgs] = useState('{url}');
 
   const loadAccel = useCallback(async () => {
     setAccelLoading(true);
@@ -32,10 +38,24 @@ export default function SmartPlaybackPanel({
     api.getSettings().then((s) => {
       setSettings(s);
       setSliderVal(Number(s.bufferWaitSecs) || resolveBufferConfig(s.bufferPreset).wait);
+      setCustomArgs(s.customPlayerArgs || '{url}');
     }).catch(() => undefined);
-    api.adSkipMemory().then(setMemory).catch(() => undefined);
+    api.introOutroList().then(setIntroOutro).catch(() => undefined);
     void loadAccel();
   }, [loadAccel]);
+
+  const pickCustomPlayer = async (): Promise<void> => {
+    try {
+      const picked = await api.pickCustomPlayer();
+      if (!picked) return;
+      await patchSettings(
+        { customPlayerPath: picked, playerMode: 'custom' },
+        `已选择外部播放器并切换为「自选外部播放器」：${picked.split(/[\\/]/).pop() || picked}`,
+      );
+    } catch (e) {
+      showToast(`选择播放器失败：${cleanError(e)}`, 'error');
+    }
+  };
 
   const patchSettings = async (patch: Partial<Settings>, toastMsg?: string): Promise<void> => {
     try {
@@ -47,10 +67,10 @@ export default function SmartPlaybackPanel({
     }
   };
 
-  const clearMemory = async (key?: string): Promise<void> => {
+  const clearIntroOutro = async (key?: string): Promise<void> => {
     try {
-      setMemory(await api.adSkipClearMemory(key));
-      showToast(key ? '已删除该条片头记忆' : '已清空全部片头广告记忆');
+      setIntroOutro(await api.introOutroClear(key));
+      showToast(key ? '已删除该剧的片头片尾设置' : '已清空全部片头片尾设置');
     } catch (e) {
       showToast(`操作失败：${cleanError(e)}`, 'error');
     }
@@ -60,6 +80,75 @@ export default function SmartPlaybackPanel({
 
   return (
     <>
+      <section className="panel" id="player-mode-panel">
+        <div className="panel-title">
+          <MonitorPlay size={17} /> 播放方式与播放器
+        </div>
+        <div className="sp-sub-label">选择点击播放后在哪里播放（保存后下一次播放立即按新方式执行）</div>
+        <div className="sp-buffer-grid sp-mode-grid">
+          {PLAYER_MODES.map((m) => {
+            const active = (settings?.playerMode || 'window') === m.key;
+            return (
+              <button
+                key={m.key}
+                type="button"
+                className={`sp-buf-card ${active ? 'active' : ''}`}
+                disabled={!settings}
+                onClick={() => {
+                  if (m.key === 'custom' && !String(settings?.customPlayerPath || '').trim()) {
+                    showToast('请先在下方选择外部播放器 exe 文件', 'error');
+                    return;
+                  }
+                  void patchSettings({ playerMode: m.key }, `播放方式已切换为「${m.name}」`);
+                }}
+              >
+                <span className="sp-buf-name">{m.name}</span>
+                <span className="sp-buf-desc">{m.desc}</span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="panel-hint">
+          软件内嵌播放会把视频画面直接嵌在主窗口内，由底部播放条控制，适合边看边用电脑；独立窗口播放会弹出 mpv
+          窗口，支持顶栏、右键菜单与窗口快捷键；自选外部播放器则把解析出的播放地址交给你的播放器程序。
+        </div>
+
+        <div className="sp-divider" />
+        <div className="sp-sub-label">自选外部播放器设置</div>
+        <div className="pm-row">
+          <input
+            className="input pm-path-input mono"
+            value={settings?.customPlayerPath || ''}
+            readOnly
+            placeholder="尚未选择，例如 C:\\Program Files\\DAUM\\PotPlayer\\PotPlayerMini64.exe"
+            title={settings?.customPlayerPath || ''}
+          />
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void pickCustomPlayer()}>
+            <FolderOpen size={14} /> 选择 exe
+          </button>
+        </div>
+        <div className="pm-row">
+          <input
+            className="input pm-args-input mono"
+            value={customArgs}
+            placeholder="{url}"
+            spellCheck={false}
+            onChange={(e) => setCustomArgs(e.target.value)}
+            onBlur={() => {
+              const val = customArgs.trim() || '{url}';
+              if (val !== (settings?.customPlayerArgs || '{url}')) {
+                void patchSettings({ customPlayerArgs: val }, '外部播放器启动参数已保存');
+              }
+            }}
+          />
+        </div>
+        <div className="panel-hint">
+          启动参数模板支持占位符：<code>{'{url}'}</code> 播放地址、<code>{'{title}'}</code> 影片名、
+          <code>{'{episode}'}</code> 集名；含空格的参数请用双引号包裹，例如
+          <code>"&#123;url&#125;" --title="&#123;title&#125;"</code>。留空时默认只传 <code>{'{url}'}</code>。
+        </div>
+      </section>
+
       <section className="panel" id="smart-ad-panel">
         <div className="panel-title">
           <ShieldCheck size={17} /> 智能去广告
@@ -68,9 +157,9 @@ export default function SmartPlaybackPanel({
         <div className="kv-list">
           <div className="kv sp-toggle-row">
             <div>
-              <div className="kv-key">片头智能去广告（画面识别）</div>
+              <div className="kv-key">剧集广告智能跳过（画面识别）</div>
               <div className="panel-hint sp-inline-hint">
-                开播后后台离线 OCR 识别「澳门新葡京/威尼斯人等博彩推广」与「加微信/卖货引流」片头，确认后自动跳过并记忆到该影视源和剧集；后续剧集直接秒跳，不弹窗、不打断观看。
+                播放后后台离线 OCR 识别剧集画面里的「澳门新葡京/百家乐等博彩推广」与「加微信/扫码/卖货引流」广告，确认是广告后自动跳过（可点播放条上的「已跳过广告 · 撤销」退回），不弹窗。
               </div>
             </div>
             <button
@@ -81,7 +170,7 @@ export default function SmartPlaybackPanel({
               disabled={!settings}
               onClick={() => {
                 const next = !(settings?.adSkipEnabled !== false);
-                void patchSettings({ adSkipEnabled: next }, next ? '已开启片头智能去广告' : '已关闭片头智能去广告');
+                void patchSettings({ adSkipEnabled: next }, next ? '已开启剧集广告智能跳过' : '已关闭剧集广告智能跳过');
               }}
             >
               <span className="switch-knob" />
@@ -109,56 +198,41 @@ export default function SmartPlaybackPanel({
               <span className="switch-knob" />
             </button>
           </div>
-
-          <div className="kv sp-toggle-row">
-            <div>
-              <div className="kv-key">全局固定跳过片头</div>
-              <div className="panel-hint sp-inline-hint">
-                适用于所有源都带固定时长片头的特殊情况；设为「不强制」时由智能识别与记忆自动处理。
-              </div>
-            </div>
-            <select
-              className="sp-select"
-              value={Number(settings?.adManualSkipSecs || 0)}
-              disabled={!settings}
-              onChange={(e) => void patchSettings({ adManualSkipSecs: Number(e.target.value) }, '片头跳过设置已保存')}
-            >
-              <option value={0}>不强制跳过</option>
-              {[15, 20, 30, 45, 60, 90].map((s) => (
-                <option key={s} value={s}>
-                  固定跳过 {s} 秒
-                </option>
-              ))}
-            </select>
-          </div>
         </div>
 
         <div className="sp-memory-box">
           <div className="sp-memory-head">
-            <span>已学习的片头广告位置（{memory.length}）</span>
-            {memory.length > 0 && (
-              <button type="button" className="db-text-btn" onClick={() => void clearMemory()}>
+            <span>片头片尾跳过（{introOutro.length}）</span>
+            {introOutro.length > 0 && (
+              <button type="button" className="db-text-btn" onClick={() => void clearIntroOutro()}>
                 清空全部
               </button>
             )}
           </div>
-          {memory.length === 0 ? (
-            <div className="panel-hint">暂无记录。播放含片头广告的影片后会自动学习，也可在播放条里手动标记。</div>
+          <div className="panel-hint">
+            片头片尾跳过与去广告相互独立：在独立 mpv 播放窗口中，播放到片头结束处点击底部「片头」按钮（或右键菜单），播放到片尾开始处点击「片尾」按钮，自动记录当前播放时间；下一集起播会自动跳到片头时间，播到片尾时间自动切下一集。
+          </div>
+          {introOutro.length === 0 ? (
+            <div className="panel-hint">暂无设置。在 mpv 播放器里点击「片头」「片尾」按钮即可按当前时间记录。</div>
           ) : (
             <div className="sp-memory-list">
-              {memory.slice(0, 8).map((m) => (
+              {introOutro.slice(0, 8).map((m) => (
                 <div className="sp-memory-item" key={m.key}>
                   <div className="sp-memory-info">
                     <span className="sp-memory-title">{m.label}</span>
                     <span className="sp-memory-meta">
-                      跳过前 {m.seconds} 秒 · {m.source === 'manual' ? '手动标记' : '智能识别'} · {formatDate(m.updatedAt)}
+                      {m.introEnd ? `片头跳到 ${formatTime(m.introEnd)}` : '片头未设'}
+                      {' · '}
+                      {m.outroStart ? `片尾从 ${formatTime(m.outroStart)} 切入` : '片尾未设'}
+                      {' · '}
+                      {formatDate(m.updatedAt)}
                     </span>
                   </div>
                   <button
                     type="button"
                     className="pb-icon-btn"
-                    title="删除此条记忆"
-                    onClick={() => void clearMemory(m.key)}
+                    title="删除此剧的片头片尾设置"
+                    onClick={() => void clearIntroOutro(m.key)}
                   >
                     <Trash2 size={14} />
                   </button>

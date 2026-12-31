@@ -231,7 +231,7 @@ export default function DetailModal({
         {loading ? (
           <div className="modal-loading">
             <Loader2 size={26} className="spin" />
-            <span>正在加载详情…</span>
+            <span>正在获取剧集列表与播放线路…</span>
           </div>
         ) : error ? (
           <div className="modal-error">

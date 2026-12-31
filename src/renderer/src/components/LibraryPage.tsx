@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { History, Loader2, Play, Star, Trash2 } from 'lucide-react';
-import type { FavoriteItem, HistoryItem, PlayRequest, VideoItem } from '@shared/types';
+import type { FavoriteItem, HistoryItem, PlayQueueContext, PlayRequest, VideoItem } from '@shared/types';
 import { api, cleanError, formatDate, formatTime } from '../api';
 import Poster from './Poster';
 import VideoCard from './VideoCard';
@@ -12,6 +12,7 @@ interface LibraryPageProps {
     item: VideoItem,
     sources?: Array<{ siteKey: string; siteName: string; item: VideoItem }>,
   ) => void;
+  onPlay: (req: PlayRequest, queue?: PlayQueueContext) => Promise<boolean>;
   showToast: (text: string, kind?: 'info' | 'error') => void;
 }
 
@@ -29,7 +30,7 @@ function ClampProgress({ position, duration }: { position: number; duration: num
   );
 }
 
-export default function LibraryPage({ mode, onOpenDetail, showToast }: LibraryPageProps): React.JSX.Element {
+export default function LibraryPage({ mode, onOpenDetail, onPlay, showToast }: LibraryPageProps): React.JSX.Element {
   const [favorites, setFavorites] = useState<FavoriteItem[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -129,9 +130,7 @@ export default function LibraryPage({ mode, onOpenDetail, showToast }: LibraryPa
           episodeIndex: ei,
         },
       };
-      const resolved = await api.play(req);
-      const resumeNote = resolved.startAt && resolved.startAt > 20 ? `，从 ${formatTime(resolved.startAt)} 继续` : '';
-      showToast(`已在独立播放窗口打开：${req.meta.vodName} · ${ep.name}${resumeNote}`);
+      await onPlay(req, { detail: d, siteKey: h.siteKey, routeIndex: ri, episodeIndex: ei });
     } catch (e) {
       showToast(`继续播放失败：${cleanError(e)}`, 'error');
     } finally {

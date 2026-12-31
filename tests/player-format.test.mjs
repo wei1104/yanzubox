@@ -10,6 +10,7 @@ import {
   normalizeTracks,
   neighborEpisode,
   parseAspectRatio,
+  buildCustomPlayerArgs,
 } from '../.test-build/player-format.mjs';
 
 test('码率与网速格式化', () => {
@@ -51,6 +52,17 @@ test('画面比例支持分数与 mpv 小数格式等价比较', () => {
   assert.ok(Math.abs(parseAspectRatio('4:3') - parseAspectRatio('1.333333')) < 0.001);
   assert.equal(parseAspectRatio('no'), null);
   assert.equal(parseAspectRatio(''), null);
+});
+
+test('自定义外部播放器参数模板：占位符、引号与自动补 url', () => {
+  const url = 'http://127.0.0.1/video.m3u8?token=abc';
+  assert.deepEqual(buildCustomPlayerArgs('', { url }), [url]);
+  assert.deepEqual(buildCustomPlayerArgs('"{url}" --title="{title}" --ep={episode}', { url, title: '我的剧 第1集', episode: '第1集' }), [
+    url,
+    '--title=我的剧 第1集',
+    '--ep=第1集',
+  ]);
+  assert.deepEqual(buildCustomPlayerArgs('--start-paused "{title}"', { url, title: 'T' }), [url, '--start-paused', 'T']);
 });
 
 test('剧集上下集计算支持跨线路顺延与边界返回 null', () => {

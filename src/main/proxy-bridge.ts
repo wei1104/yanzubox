@@ -77,14 +77,21 @@ export class LocalProxyBridge {
       for (const [k, v] of Object.entries(out.headers || {})) {
         const lk = k.toLowerCase();
         // body 已是解码后的字节数组：去掉会影响 Node 写入的逐跳头与长度头
-        if (lk === 'content-length' || lk === 'transfer-encoding' || lk === 'connection' || lk === 'content-encoding') {
+        if (
+          lk === 'content-length' ||
+          lk === 'transfer-encoding' ||
+          lk === 'connection' ||
+          lk === 'keep-alive' ||
+          lk === 'content-encoding'
+        ) {
           continue;
         }
         headers[k] = v;
       }
       const status = Number(out.status) || 200;
+      const safeStatus = status >= 100 && status <= 599 ? status : 200;
       headers['Content-Length'] = out.body.length;
-      res.writeHead(status >= 100 && status <= 599 ? status : 200, headers);
+      res.writeHead(safeStatus, headers);
       if (req.method === 'HEAD') res.end();
       else res.end(out.body);
     } catch (e) {

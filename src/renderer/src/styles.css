@@ -2354,7 +2354,7 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   padding: 0 46px;
-  background: linear-gradient(180deg, rgba(0, 0, 0, 0.78) 0%, rgba(20, 20, 20, 0.38) 65%, rgba(20, 20, 20, 0) 100%);
+  background: #141414;
   transition: background 0.3s ease, box-shadow 0.3s ease;
 }
 
@@ -4248,6 +4248,13 @@ button:disabled {
   flex-direction: column;
   gap: 9px;
   overflow: visible;
+  transition: opacity 0.24s ease;
+}
+
+/* 内嵌播放时控制栏自动隐藏（鼠标静止或继续播放后收起；只改透明度，不改变占位，避免视频区域重排） */
+.player-bar.pb-bar.auto-hidden {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .player-bar.pb-bar.has-error {
@@ -4811,8 +4818,7 @@ button:disabled {
 }
 
 .db-head {
-  background: linear-gradient(180deg, rgba(36, 30, 30, 0.72) 0%, rgba(20, 20, 20, 0) 100%);
-  border-radius: 16px;
+  background: transparent;
   padding: 6px 0 0;
   margin-bottom: 18px;
 }
@@ -5563,4 +5569,184 @@ button:disabled {
 .sp-toggle-row .kv-key svg {
   display: inline-block;
   vertical-align: -2px;
+}
+
+/* 播放方式与播放器设置 */
+.sp-mode-grid { grid-template-columns: repeat(3, 1fr); }
+.pm-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.pm-path-input,
+.pm-args-input {
+  flex: 1;
+  min-width: 0;
+}
+.panel-hint code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+}
+
+/* 内嵌播放：视频子窗口占据中间区域，导航内容区锁定，只保留窗口控制按钮与底部播放条 */
+.nf-app.embed-live .nf-logo,
+.nf-app.embed-live .nf-links,
+.nf-app.embed-live .nf-search,
+.nf-app.embed-live .nf-pan-btn,
+.nf-app.embed-live .nf-icon-nav {
+  opacity: 0.35;
+  pointer-events: none;
+}
+.nf-app.embed-live .nf-nav {
+  background: #141414;
+}
+.nf-app.embed-live,
+.nf-app.embed-live .nf-main {
+  background: #141414;
+}
+.nf-app.embed-live .content {
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+/* 内嵌视频卡片外框：由 mpv 宿主窗口覆盖内部，只露出圆角描边与柔和阴影，减少生硬窗口感 */
+.embed-frame {
+  position: fixed;
+  left: 14px;
+  right: 14px;
+  top: 78px;
+  bottom: 124px;
+  z-index: 5;
+  background: #000;
+  border-radius: 16px;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  pointer-events: none;
+}
+/* 内嵌播放全屏：隐藏导航栏，视频铺满顶部与左右，背景纯黑沉浸 */
+.nf-app.embed-live.embed-fullscreen,
+.nf-app.embed-live.embed-fullscreen .nf-main {
+  background: #000;
+}
+.nf-app.embed-live.embed-fullscreen .nf-nav {
+  display: none;
+}
+.nf-app.embed-live.embed-fullscreen .embed-frame {
+  display: none;
+}
+
+/* 检查更新面板与弹窗 */
+.update-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+.update-status-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.update-modal {
+  width: min(560px, 92vw);
+  max-width: 560px;
+  padding: 24px 24px 20px;
+}
+.update-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding-right: 30px;
+}
+.update-ico {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(229, 9, 20, 0.16);
+  color: #ff5b65;
+  flex-shrink: 0;
+}
+.update-title {
+  font-size: 18px;
+  font-weight: 800;
+  color: #fff;
+}
+.update-sub {
+  font-size: 12.5px;
+  color: #9a9aa3;
+  margin-top: 2px;
+}
+.update-notes {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #141418;
+  border: 1px solid var(--border-soft);
+  color: #c9c9d1;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.65;
+  user-select: text;
+}
+.update-error {
+  margin-bottom: 14px;
+}
+.update-progress-wrap {
+  margin-bottom: 16px;
+}
+.update-progress-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  color: #e7e7ec;
+  margin-bottom: 10px;
+}
+.update-progress-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: #22232a;
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+.update-progress-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #e50914, #ff6b74);
+  transition: width 0.25s ease;
+}
+.update-progress-meta {
+  font-size: 12px;
+  color: #9a9aa3;
+  margin-bottom: 8px;
+}
+.update-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 16px;
+}
+.update-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+}
+.update-warn {
+  color: #f5b841;
 }
